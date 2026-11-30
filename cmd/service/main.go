@@ -36,7 +36,9 @@ func run() error {
 
 	appCtx, cancelApp := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelApp()
-	c.PositionsPoller.Start(appCtx)
+	if err := c.PositionsPoller.Start(appCtx); err != nil {
+		return fmt.Errorf("start positions poller: %w", err)
+	}
 
 	serveErr := serve(ctx, c.Server, c.Logger)
 

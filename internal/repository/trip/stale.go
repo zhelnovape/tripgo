@@ -2,10 +2,12 @@ package trip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	domain "github.com/zhelnovape/template/internal/domain/trip"
@@ -44,4 +46,29 @@ func (r *Repository) ListStale(ctx context.Context, staleAfter time.Duration) ([
 		return nil, fmt.Errorf("scan stale trips: %w", err)
 	}
 	return trips, nil
+}
+
+func (r *Repository) IsStale(ctx context.Context, tripID uuid.UUID, staleAfter time.Duration) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
+	defer cancel()
+
+	query, args, err := psql.
+		Select("1").
+		From(tripsTable).
+		Where(sq.Eq{"id": tripID, statusColumn: string(domain.StatusActive)}).
+		Where(sq.Expr(lastSeenExpr+" < now() - ?::bigint * interval '1 microsecond'", staleAfter.Microseconds())).
+		ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build select is stale query: %w", err)
+	}
+
+	var one int
+	err = r.conn(ctx).QueryRow(ctx, query, args...).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("execute select is stale: %w", err)
+	}
+	return true, nil
 }

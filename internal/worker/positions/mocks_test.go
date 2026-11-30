@@ -43,6 +43,21 @@ func (m *MockstaleTripSource) EXPECT() *MockstaleTripSourceMockRecorder {
 	return m.recorder
 }
 
+// IsStale mocks base method.
+func (m *MockstaleTripSource) IsStale(ctx context.Context, tripID uuid.UUID, staleAfter time.Duration) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsStale", ctx, tripID, staleAfter)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IsStale indicates an expected call of IsStale.
+func (mr *MockstaleTripSourceMockRecorder) IsStale(ctx, tripID, staleAfter any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsStale", reflect.TypeOf((*MockstaleTripSource)(nil).IsStale), ctx, tripID, staleAfter)
+}
+
 // ListStale mocks base method.
 func (m *MockstaleTripSource) ListStale(ctx context.Context, staleAfter time.Duration) ([]model.StaleTrip, error) {
 	m.ctrl.T.Helper()

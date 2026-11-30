@@ -6,12 +6,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
+
+	"github.com/zhelnovape/template/internal/model"
 )
 
 const (
@@ -247,7 +250,7 @@ func TestPoller_StopsOnContextCancel(t *testing.T) {
 
 	e := newEnv(t, 4, 10)
 	ctx, cancel := context.WithCancel(context.Background())
-	e.poller.Start(ctx)
+	require.NoError(t, e.poller.Start(ctx))
 
 	cancel()
 	e.poller.Wait()
@@ -303,4 +306,71 @@ func TestPoller_StopWithoutStart(t *testing.T) {
 	e := newEnv(t, 1, 1)
 
 	require.NoError(t, e.poller.Stop(context.Background()))
+}
+
+func TestPool_TripNoLongerStaleIsNotPushed(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	e := newEnv(t, 1, 10)
+	e.source = NewMockstaleTripSource(ctrl)
+	e.poller.source = e.source
+	st := staleTrips(1)[0]
+	e.source.EXPECT().IsStale(gomock.Any(), st.TripID, gomock.Any()).Return(false, nil)
+	require.Equal(t, ResultQueued, e.queue.Enqueue(task(st)))
+
+	e.start(t)
+	require.NoError(t, e.poller.Stop(context.Background()))
+
+	assert.Equal(t, int64(1), e.count(t, requestsMetric, "cancelled"))
+	assert.Equal(t, int64(0), e.count(t, requestsMetric, "success"))
+}
+
+func TestScan_StopsEnqueueingAfterContextCancel(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, 1, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.source.EXPECT().ListStale(gomock.Any(), gomock.Any()).Return(staleTrips(3), nil)
+	cancel()
+
+	e.poller.scan(ctx)
+
+	assert.Equal(t, 0, e.queue.Len())
+}
+
+func TestPoller_StartAfterStopFails(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, 1, 1)
+	require.NoError(t, e.poller.Stop(context.Background()))
+
+	require.ErrorIs(t, e.poller.Start(context.Background()), ErrStopped)
+	require.NoError(t, e.poller.Stop(context.Background()))
+}
+
+func TestPoller_StopDoesNotWaitForSlowScanner(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, 1, 10)
+	inList := make(chan struct{})
+	release := make(chan struct{})
+	e.source.EXPECT().ListStale(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, time.Duration) ([]model.StaleTrip, error) {
+			close(inList)
+			<-release
+			return staleTrips(2), nil
+		})
+	e.start(t)
+	e.ticker.tick()
+	<-inList
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := e.poller.Stop(stopCtx)
+	close(release)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	e.poller.Wait()
+	assert.Equal(t, 0, e.queue.Len())
 }

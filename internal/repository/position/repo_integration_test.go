@@ -12,11 +12,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/metric/noop"
 
 	domain "github.com/zhelnovape/template/internal/domain/trip"
 	"github.com/zhelnovape/template/internal/infra/postgres/transaction"
+	"github.com/zhelnovape/template/internal/model"
 	positionrepo "github.com/zhelnovape/template/internal/repository/position"
 	triprepo "github.com/zhelnovape/template/internal/repository/trip"
+	saveusecase "github.com/zhelnovape/template/internal/usecase/position/save"
 )
 
 const queryTimeout = 3 * time.Second
@@ -137,22 +140,34 @@ func (s *RepositorySuite) TestTouchCompletedTrip() {
 	s.Nil(s.lastPositionAt(tr.ID))
 }
 
+type failingPositionSaver struct {
+	err error
+}
+
+func (f failingPositionSaver) Save(context.Context, *domain.Position) error { return f.err }
+
+type noopCanceller struct{}
+
+func (noopCanceller) Cancel(uuid.UUID) {}
+
+type fixedClock struct{}
+
+func (fixedClock) Now() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
+
 func (s *RepositorySuite) TestSaveRollsBackAtomically() {
 	tr := s.newTrip()
-	errAfterInsert := errors.New("something went wrong after insert")
-	p := s.newPosition(tr.ID, time.Now().UTC().Truncate(time.Microsecond))
+	errInsert := errors.New("insert position failed")
+	counter, err := noop.NewMeterProvider().Meter("test").Int64Counter("saved")
+	s.Require().NoError(err)
+	uc := saveusecase.New(s.trips, failingPositionSaver{err: errInsert}, noopCanceller{}, s.txManager, fixedClock{}, counter)
 
-	err := s.txManager.Do(context.Background(), func(ctx context.Context) error {
-		if err := s.trips.TouchLastPosition(ctx, p.TripID, p.RecordedAt); err != nil {
-			return err
-		}
-		if err := s.positions.Save(ctx, p); err != nil {
-			return err
-		}
-		return errAfterInsert
+	_, err = uc.Execute(context.Background(), model.SavePosition{
+		TripID:     tr.ID,
+		Point:      domain.Point{Latitude: 59.93, Longitude: 30.33},
+		RecordedAt: time.Now().UTC().Truncate(time.Microsecond),
 	})
 
-	s.Require().ErrorIs(err, errAfterInsert)
+	s.Require().ErrorIs(err, errInsert)
 	s.Nil(s.lastPositionAt(tr.ID))
 	positions, err := s.positions.ListByTrip(context.Background(), tr.ID)
 	s.Require().NoError(err)

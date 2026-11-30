@@ -30,6 +30,19 @@ func WithTicker(f TickerFactory) Option {
 	return func(p *Poller) { p.newTicker = f }
 }
 
+var (
+	ErrAlreadyStarted = errors.New("position poller already started")
+	ErrStopped        = errors.New("position poller already stopped")
+)
+
+type state int
+
+const (
+	stateNew state = iota
+	stateRunning
+	stateStopped
+)
+
 type Poller struct {
 	cfg       Config
 	queue     *Queue
@@ -42,9 +55,10 @@ type Poller struct {
 
 	activeWorkers atomic.Int64
 
-	startOnce     sync.Once
-	stopOnce      sync.Once
+	mu            sync.Mutex
+	state         state
 	stopErr       error
+	stopDone      chan struct{}
 	cancelScanner context.CancelFunc
 	cancelWorkers context.CancelFunc
 	scannerDone   chan struct{}
@@ -88,25 +102,35 @@ func New(
 	return p, nil
 }
 
-func (p *Poller) Start(ctx context.Context) {
-	p.startOnce.Do(func() {
-		var scannerCtx, workersCtx context.Context
-		scannerCtx, p.cancelScanner = context.WithCancel(ctx)
-		workersCtx, p.cancelWorkers = context.WithCancel(ctx)
+func (p *Poller) Start(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-		p.workers.Add(p.cfg.Workers)
-		for i := range p.cfg.Workers {
-			go p.runWorker(workersCtx, i)
-		}
-		go p.runScanner(scannerCtx)
+	switch p.state {
+	case stateRunning:
+		return ErrAlreadyStarted
+	case stateStopped:
+		return ErrStopped
+	}
+	p.state = stateRunning
 
-		p.logger.InfoContext(ctx, "position poller started",
-			"workers", p.cfg.Workers,
-			"queue_size", cap(p.queue.tasks),
-			"check_interval", p.cfg.CheckInterval,
-			"stale_after", p.cfg.StaleAfter,
-		)
-	})
+	var scannerCtx, workersCtx context.Context
+	scannerCtx, p.cancelScanner = context.WithCancel(ctx)
+	workersCtx, p.cancelWorkers = context.WithCancel(ctx)
+
+	p.workers.Add(p.cfg.Workers)
+	for i := range p.cfg.Workers {
+		go p.runWorker(workersCtx, i)
+	}
+	go p.runScanner(scannerCtx)
+
+	p.logger.InfoContext(ctx, "position poller started",
+		"workers", p.cfg.Workers,
+		"queue_size", cap(p.queue.tasks),
+		"check_interval", p.cfg.CheckInterval,
+		"stale_after", p.cfg.StaleAfter,
+	)
+	return nil
 }
 
 func (p *Poller) Wait() {
@@ -115,21 +139,40 @@ func (p *Poller) Wait() {
 }
 
 func (p *Poller) Stop(ctx context.Context) error {
-	p.stopOnce.Do(func() {
+	p.mu.Lock()
+	if p.state == stateStopped {
+		done := p.stopDone
+		p.mu.Unlock()
+		<-done
+		return p.stopErr
+	}
+	wasRunning := p.state == stateRunning
+	p.state = stateStopped
+	p.stopDone = make(chan struct{})
+	p.mu.Unlock()
+
+	if wasRunning {
 		p.stopErr = p.stop(ctx)
-	})
+	} else {
+		p.stopErr = p.metrics.gauges.Unregister()
+	}
+	close(p.stopDone)
 	return p.stopErr
 }
 
 func (p *Poller) stop(ctx context.Context) error {
-	if p.cancelScanner == nil {
-		return p.metrics.gauges.Unregister()
-	}
+	var err error
 
 	p.cancelScanner()
-	<-p.scannerDone
-	p.logger.InfoContext(ctx, "position scanner stopped")
+	select {
+	case <-p.scannerDone:
+		p.logger.InfoContext(ctx, "position scanner stopped")
+	case <-ctx.Done():
+		err = fmt.Errorf("stop position scanner: %w", ctx.Err())
+		p.logger.WarnContext(ctx, "position scanner did not stop in time")
+	}
 
+	// Enqueue после close возвращает ResultDropped, так что запоздавший сканер ничего не сломает.
 	p.queue.close()
 
 	workersDone := make(chan struct{})
@@ -138,14 +181,13 @@ func (p *Poller) stop(ctx context.Context) error {
 		close(workersDone)
 	}()
 
-	var err error
 	select {
 	case <-workersDone:
 		p.logger.InfoContext(ctx, "position workers drained the queue and stopped")
 	case <-ctx.Done():
 		p.cancelWorkers()
 		<-workersDone
-		err = fmt.Errorf("drain position requests queue: %w", ctx.Err())
+		err = errors.Join(err, fmt.Errorf("drain position requests queue: %w", ctx.Err()))
 		p.logger.WarnContext(ctx, "position workers stopped before draining the queue", "left", p.queue.Len())
 	}
 	p.cancelWorkers()
@@ -184,6 +226,10 @@ func (p *Poller) scan(ctx context.Context) {
 
 	link := trace.LinkFromContext(ctx)
 	for _, t := range trips {
+		if ctx.Err() != nil {
+			return
+		}
+
 		result := p.queue.Enqueue(Task{
 			TripID:     t.TripID,
 			DriverID:   t.DriverID,
@@ -243,8 +289,21 @@ func (p *Poller) handle(ctx context.Context, workerID int, task Task) {
 	reqCtx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 
+	stale, err := p.source.IsStale(reqCtx, task.TripID, p.cfg.StaleAfter)
+	if err != nil {
+		p.metrics.requests.Add(ctx, 1, resultAttr(requestError))
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "check trip is stale")
+		p.logger.WarnContext(ctx, "check trip is stale failed", "trip_id", task.TripID, "error", err)
+		return
+	}
+	if !stale {
+		p.metrics.requests.Add(ctx, 1, resultAttr(requestCancelled))
+		return
+	}
+
 	started := time.Now()
-	err := p.pusher.RequestPosition(reqCtx, task.TripID, task.DriverID)
+	err = p.pusher.RequestPosition(reqCtx, task.TripID, task.DriverID)
 	elapsed := time.Since(started).Seconds()
 
 	result := requestSuccess

@@ -53,6 +53,8 @@ func newEnv(t *testing.T, workers, queueSize int) *env {
 		metrics: sdkmetric.NewManualReader(),
 	}
 
+	e.source.EXPECT().IsStale(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+
 	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(e.metrics)).Meter("test")
 	cfg := Config{
 		CheckInterval:  30 * time.Second,
@@ -72,7 +74,7 @@ func newEnv(t *testing.T, workers, queueSize int) *env {
 func (e *env) start(t *testing.T) {
 	t.Helper()
 
-	e.poller.Start(context.Background())
+	require.NoError(t, e.poller.Start(context.Background()))
 	t.Cleanup(func() { _ = e.poller.Stop(context.Background()) })
 }
 

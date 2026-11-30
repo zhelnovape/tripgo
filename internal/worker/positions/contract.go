@@ -13,6 +13,7 @@ import (
 type (
 	staleTripSource interface {
 		ListStale(ctx context.Context, staleAfter time.Duration) ([]model.StaleTrip, error)
+		IsStale(ctx context.Context, tripID uuid.UUID, staleAfter time.Duration) (bool, error)
 	}
 
 	pusher interface {
