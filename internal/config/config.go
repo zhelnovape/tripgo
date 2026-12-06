@@ -11,6 +11,7 @@ import (
 
 type Config struct {
 	HTTP            HTTP
+	GRPC            GRPC
 	LogLevel        string
 	ShutdownTimeout time.Duration
 	DB              Database
@@ -37,6 +38,10 @@ type HTTP struct {
 	ReadHeaderTimeout time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
+}
+
+type GRPC struct {
+	Addr string
 }
 
 type Database struct {
@@ -70,6 +75,10 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if cfg.HTTP.IdleTimeout, err = getDurOrErr("HTTP_IDLE_TIMEOUT"); err != nil {
+		return nil, err
+	}
+
+	if cfg.GRPC.Addr, err = getStrOrErr("GRPC_ADDR"); err != nil {
 		return nil, err
 	}
 

@@ -14,6 +14,14 @@ import (
 
 	"github.com/zhelnovape/template/internal/config"
 	pushgateway "github.com/zhelnovape/template/internal/gateway/push"
+	"github.com/zhelnovape/template/internal/grpc/interceptor"
+	grpcserver "github.com/zhelnovape/template/internal/grpc/server"
+	"github.com/zhelnovape/template/internal/grpc/service"
+	addpositiongrpc "github.com/zhelnovape/template/internal/grpc/trip/addposition"
+	creategrpc "github.com/zhelnovape/template/internal/grpc/trip/create"
+	finishgrpc "github.com/zhelnovape/template/internal/grpc/trip/finish"
+	getgrpc "github.com/zhelnovape/template/internal/grpc/trip/get"
+	listpositionsgrpc "github.com/zhelnovape/template/internal/grpc/trip/listpositions"
 	"github.com/zhelnovape/template/internal/http/health"
 	"github.com/zhelnovape/template/internal/http/middleware"
 	positionlisthttp "github.com/zhelnovape/template/internal/http/position/list"
@@ -43,6 +51,7 @@ const (
 
 type Container struct {
 	Server          *http.Server
+	GRPCServer      *grpcserver.Server
 	Logger          *slog.Logger
 	PositionsPoller *positionsworker.Poller
 	positionQueue   *positionsworker.Queue
@@ -85,7 +94,17 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		return nil, errors.Join(err, c.Close(ctx))
 	}
 
-	handler, err := newHandler(cfg, c, meter)
+	uc, err := newUseCases(cfg, c, meter)
+	if err != nil {
+		return nil, errors.Join(err, c.Close(ctx))
+	}
+
+	handler, err := newHandler(cfg, c, meter, uc)
+	if err != nil {
+		return nil, errors.Join(err, c.Close(ctx))
+	}
+
+	c.GRPCServer, err = newGRPCServer(c, meter, uc)
 	if err != nil {
 		return nil, errors.Join(err, c.Close(ctx))
 	}
@@ -102,7 +121,15 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 	return c, nil
 }
 
-func newHandler(cfg *config.Config, c *Container, meter metric.Meter) (http.Handler, error) {
+type useCases struct {
+	createTrip    *createuc.UseCase
+	getTrip       *getuc.UseCase
+	finishTrip    *finishuc.UseCase
+	savePosition  *positionsaveuc.UseCase
+	listPositions *positionlistuc.UseCase
+}
+
+func newUseCases(cfg *config.Config, c *Container, meter metric.Meter) (*useCases, error) {
 	tripsCreated, err := meter.Int64Counter("tripgo.trips.created",
 		metric.WithUnit("{trip}"),
 		metric.WithDescription("Number of created trips."),
@@ -132,21 +159,47 @@ func newHandler(cfg *config.Config, c *Container, meter metric.Meter) (http.Hand
 	positionRepo := positionrepo.New(c.pool, cfg.DB.QueryTimeout)
 	clk := clock.New()
 
-	createTrip := createuc.New(tripRepo, txManager, clk, c.Logger, tripsCreated)
-	getTrip := getuc.New(tripRepo)
-	finishTrip := finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted)
-	savePosition := positionsaveuc.New(tripRepo, positionRepo, c.positionQueue, txManager, clk, positionsSaved)
-	listPositions := positionlistuc.New(tripRepo, positionRepo)
+	return &useCases{
+		createTrip:    createuc.New(tripRepo, txManager, clk, c.Logger, tripsCreated),
+		getTrip:       getuc.New(tripRepo),
+		finishTrip:    finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted),
+		savePosition:  positionsaveuc.New(tripRepo, positionRepo, c.positionQueue, txManager, clk, positionsSaved),
+		listPositions: positionlistuc.New(tripRepo, positionRepo),
+	}, nil
+}
 
+func newGRPCServer(c *Container, meter metric.Meter, uc *useCases) (*grpcserver.Server, error) {
+	metrics, err := interceptor.Metrics(meter)
+	if err != nil {
+		return nil, err
+	}
+
+	svc := service.New(
+		creategrpc.New(uc.createTrip, c.Logger),
+		getgrpc.New(uc.getTrip, c.Logger),
+		finishgrpc.New(uc.finishTrip, c.Logger),
+		addpositiongrpc.New(uc.savePosition, c.Logger),
+		listpositionsgrpc.New(uc.listPositions, c.Logger),
+	)
+
+	return grpcserver.New(svc, c.Logger,
+		interceptor.Tracing(c.telemetry.TracerProvider, c.telemetry.Propagator),
+		metrics,
+		interceptor.Logging(c.Logger),
+		interceptor.Recover(c.Logger),
+	), nil
+}
+
+func newHandler(cfg *config.Config, c *Container, meter metric.Meter, uc *useCases) (http.Handler, error) {
 	router := chi.NewRouter()
 	router.Method(http.MethodGet, "/health", health.New())
 	router.Method(http.MethodGet, "/ready", ready.New(c.pool, cfg.DB.QueryTimeout))
 	router.Route("/api/v1/trips", func(r chi.Router) {
-		r.Method(http.MethodPost, "/", createhttp.New(createTrip, c.Logger))
-		r.Method(http.MethodGet, "/{tripId}", gethttp.New(getTrip, c.Logger))
-		r.Method(http.MethodPost, "/{tripId}/finish", finishhttp.New(finishTrip, c.Logger))
-		r.Method(http.MethodPost, "/{tripId}/positions", positionsavehttp.New(savePosition, c.Logger))
-		r.Method(http.MethodGet, "/{tripId}/positions", positionlisthttp.New(listPositions, c.Logger))
+		r.Method(http.MethodPost, "/", createhttp.New(uc.createTrip, c.Logger))
+		r.Method(http.MethodGet, "/{tripId}", gethttp.New(uc.getTrip, c.Logger))
+		r.Method(http.MethodPost, "/{tripId}/finish", finishhttp.New(uc.finishTrip, c.Logger))
+		r.Method(http.MethodPost, "/{tripId}/positions", positionsavehttp.New(uc.savePosition, c.Logger))
+		r.Method(http.MethodGet, "/{tripId}/positions", positionlisthttp.New(uc.listPositions, c.Logger))
 	})
 
 	metrics, err := middleware.Metrics(meter, router)
