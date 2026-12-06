@@ -217,7 +217,7 @@ func newHandler(cfg *config.Config, c *Container, meter metric.Meter, uc *useCas
 
 func newPositionsPoller(cfg *config.Config, c *Container, meter metric.Meter) error {
 	pushClient, err := pushgateway.New(
-		pushgateway.Config{BaseURL: cfg.Push.HTTPURL, RequestTimeout: cfg.Push.RequestTimeout},
+		pushgateway.Config{Addr: cfg.Push.GRPCAddr, RequestTimeout: cfg.Push.RequestTimeout},
 		pushgateway.Telemetry{
 			TracerProvider: c.telemetry.TracerProvider,
 			MeterProvider:  c.telemetry.MeterProvider,
@@ -250,16 +250,19 @@ func newPositionsPoller(cfg *config.Config, c *Container, meter metric.Meter) er
 }
 
 func (c *Container) Close(ctx context.Context) error {
+	var errs []error
 	if c.pushClient != nil {
-		c.pushClient.Close()
+		if err := c.pushClient.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if err := closePool(ctx, c.pool); err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
 	if err := c.telemetry.Shutdown(ctx); err != nil {
 		c.Logger.Warn("telemetry shutdown failed", "error", err)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func closePool(ctx context.Context, pool *pgxpool.Pool) error {
