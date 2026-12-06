@@ -14,6 +14,7 @@ import (
 
 	"github.com/zhelnovape/template/internal/config"
 	pushgateway "github.com/zhelnovape/template/internal/gateway/push"
+	"github.com/zhelnovape/template/internal/gateway/tripevents"
 	"github.com/zhelnovape/template/internal/grpc/interceptor"
 	grpcserver "github.com/zhelnovape/template/internal/grpc/server"
 	"github.com/zhelnovape/template/internal/grpc/service"
@@ -31,6 +32,7 @@ import (
 	finishhttp "github.com/zhelnovape/template/internal/http/trip/finish"
 	gethttp "github.com/zhelnovape/template/internal/http/trip/get"
 	"github.com/zhelnovape/template/internal/infra/clock"
+	"github.com/zhelnovape/template/internal/infra/kafka"
 	"github.com/zhelnovape/template/internal/infra/postgres"
 	"github.com/zhelnovape/template/internal/infra/postgres/transaction"
 	"github.com/zhelnovape/template/internal/infra/telemetry"
@@ -56,6 +58,7 @@ type Container struct {
 	PositionsPoller *positionsworker.Poller
 	positionQueue   *positionsworker.Queue
 	pushClient      *pushgateway.Client
+	eventsProducer  *kafka.Producer
 	pool            *pgxpool.Pool
 	telemetry       *telemetry.Telemetry
 }
@@ -94,7 +97,12 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		return nil, errors.Join(err, c.Close(ctx))
 	}
 
-	uc, err := newUseCases(cfg, c, meter)
+	eventsPublisher, err := newEventsPublisher(cfg, c, meter)
+	if err != nil {
+		return nil, errors.Join(err, c.Close(ctx))
+	}
+
+	uc, err := newUseCases(cfg, c, meter, eventsPublisher)
 	if err != nil {
 		return nil, errors.Join(err, c.Close(ctx))
 	}
@@ -129,7 +137,28 @@ type useCases struct {
 	listPositions *positionlistuc.UseCase
 }
 
-func newUseCases(cfg *config.Config, c *Container, meter metric.Meter) (*useCases, error) {
+func newEventsPublisher(cfg *config.Config, c *Container, meter metric.Meter) (*tripevents.Publisher, error) {
+	producer, err := kafka.NewProducer(
+		kafka.ProducerConfig{Brokers: cfg.Broker.Brokers, PublishTimeout: cfg.Broker.PublishTimeout},
+		kafka.Telemetry{
+			TracerProvider: c.telemetry.TracerProvider,
+			MeterProvider:  c.telemetry.MeterProvider,
+			Propagator:     c.telemetry.Propagator,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	c.eventsProducer = producer
+
+	publisher, err := tripevents.New(producer, cfg.Broker.EventsTopic, clock.New(), meter)
+	if err != nil {
+		return nil, err
+	}
+	return publisher, nil
+}
+
+func newUseCases(cfg *config.Config, c *Container, meter metric.Meter, events *tripevents.Publisher) (*useCases, error) {
 	tripsCreated, err := meter.Int64Counter("tripgo.trips.created",
 		metric.WithUnit("{trip}"),
 		metric.WithDescription("Number of created trips."),
@@ -162,7 +191,7 @@ func newUseCases(cfg *config.Config, c *Container, meter metric.Meter) (*useCase
 	return &useCases{
 		createTrip:    createuc.New(tripRepo, txManager, clk, c.Logger, tripsCreated),
 		getTrip:       getuc.New(tripRepo),
-		finishTrip:    finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted),
+		finishTrip:    finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted, events),
 		savePosition:  positionsaveuc.New(tripRepo, positionRepo, c.positionQueue, txManager, clk, positionsSaved),
 		listPositions: positionlistuc.New(tripRepo, positionRepo),
 	}, nil
@@ -251,6 +280,9 @@ func newPositionsPoller(cfg *config.Config, c *Container, meter metric.Meter) er
 
 func (c *Container) Close(ctx context.Context) error {
 	var errs []error
+	if c.eventsProducer != nil {
+		c.eventsProducer.Close()
+	}
 	if c.pushClient != nil {
 		if err := c.pushClient.Close(); err != nil {
 			errs = append(errs, err)

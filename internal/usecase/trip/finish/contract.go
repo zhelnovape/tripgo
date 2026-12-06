@@ -24,4 +24,8 @@ type (
 	clock interface {
 		Now() time.Time
 	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, t *trip.Trip) error
+	}
 )

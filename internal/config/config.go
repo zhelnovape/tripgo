@@ -5,12 +5,14 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
 	HTTP            HTTP
 	GRPC            GRPC
+	Broker          Broker
 	LogLevel        string
 	ShutdownTimeout time.Duration
 	DB              Database
@@ -41,6 +43,12 @@ type HTTP struct {
 
 type GRPC struct {
 	Addr string
+}
+
+type Broker struct {
+	Brokers        []string
+	PublishTimeout time.Duration
+	EventsTopic    string
 }
 
 type Database struct {
@@ -129,6 +137,9 @@ func Load() (*Config, error) {
 	if err := loadPositions(cfg); err != nil {
 		return nil, err
 	}
+	if err := loadBroker(cfg); err != nil {
+		return nil, err
+	}
 
 	return cfg, nil
 }
@@ -152,6 +163,32 @@ func loadPositions(cfg *Config) error {
 		return err
 	}
 	if cfg.Push.RequestTimeout, err = getDurOrDefault("PUSH_REQUEST_TIMEOUT", time.Second); err != nil {
+		return err
+	}
+	return nil
+}
+
+func loadBroker(cfg *Config) error {
+	brokers, err := getStrOrErr("BROKER_BROKERS")
+	if err != nil {
+		return err
+	}
+	for _, b := range strings.Split(brokers, ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			cfg.Broker.Brokers = append(cfg.Broker.Brokers, b)
+		}
+	}
+	if len(cfg.Broker.Brokers) == 0 {
+		return fmt.Errorf("BROKER_BROKERS must contain at least one address, got %q", brokers)
+	}
+
+	if cfg.Broker.PublishTimeout, err = getDurOrDefault("BROKER_PUBLISH_TIMEOUT", 3*time.Second); err != nil {
+		return err
+	}
+	if cfg.Broker.PublishTimeout < time.Second {
+		return fmt.Errorf("BROKER_PUBLISH_TIMEOUT must be at least 1s, got %s", cfg.Broker.PublishTimeout)
+	}
+	if cfg.Broker.EventsTopic, err = getStrOrErr("TRIP_EVENTS_TOPIC"); err != nil {
 		return err
 	}
 	return nil
