@@ -49,6 +49,10 @@ type Broker struct {
 	Brokers        []string
 	PublishTimeout time.Duration
 	EventsTopic    string
+	CommandsTopic  string
+	DLQTopic       string
+	ConsumerGroup  string
+	Concurrency    int
 }
 
 type Database struct {
@@ -189,6 +193,18 @@ func loadBroker(cfg *Config) error {
 		return fmt.Errorf("BROKER_PUBLISH_TIMEOUT must be at least 1s, got %s", cfg.Broker.PublishTimeout)
 	}
 	if cfg.Broker.EventsTopic, err = getStrOrErr("TRIP_EVENTS_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.Broker.CommandsTopic, err = getStrOrErr("TRIP_COMMANDS_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.Broker.DLQTopic, err = getStrOrErr("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.Broker.ConsumerGroup, err = getStrOrErr("CONSUMER_GROUP"); err != nil {
+		return err
+	}
+	if cfg.Broker.Concurrency, err = getPositiveIntOrDefault("CONSUMER_CONCURRENCY", 4); err != nil {
 		return err
 	}
 	return nil

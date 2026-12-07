@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/zhelnovape/template/internal/config"
+	"github.com/zhelnovape/template/internal/consumer/tripcommands"
 	pushgateway "github.com/zhelnovape/template/internal/gateway/push"
 	"github.com/zhelnovape/template/internal/gateway/tripevents"
 	"github.com/zhelnovape/template/internal/grpc/interceptor"
@@ -36,8 +38,10 @@ import (
 	"github.com/zhelnovape/template/internal/infra/postgres"
 	"github.com/zhelnovape/template/internal/infra/postgres/transaction"
 	"github.com/zhelnovape/template/internal/infra/telemetry"
+	commandrepo "github.com/zhelnovape/template/internal/repository/command"
 	positionrepo "github.com/zhelnovape/template/internal/repository/position"
 	triprepo "github.com/zhelnovape/template/internal/repository/trip"
+	createtripcmduc "github.com/zhelnovape/template/internal/usecase/command/createtrip"
 	positionlistuc "github.com/zhelnovape/template/internal/usecase/position/list"
 	positionsaveuc "github.com/zhelnovape/template/internal/usecase/position/save"
 	createuc "github.com/zhelnovape/template/internal/usecase/trip/create"
@@ -49,11 +53,16 @@ import (
 const (
 	serviceName = "trip-service"
 	meterName   = "github.com/zhelnovape/template"
+
+	maxPollRecords     = 100
+	consumerRetryDelay = time.Second
+	lagInterval        = 5 * time.Second
 )
 
 type Container struct {
 	Server          *http.Server
 	GRPCServer      *grpcserver.Server
+	Consumer        *kafka.Consumer
 	Logger          *slog.Logger
 	PositionsPoller *positionsworker.Poller
 	positionQueue   *positionsworker.Queue
@@ -117,6 +126,11 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		return nil, errors.Join(err, c.Close(ctx))
 	}
 
+	c.Consumer, err = newConsumer(cfg, c, meter, uc)
+	if err != nil {
+		return nil, errors.Join(err, c.Close(ctx))
+	}
+
 	c.Server = &http.Server{
 		Addr:              cfg.HTTP.Addr,
 		Handler:           handler,
@@ -130,6 +144,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 }
 
 type useCases struct {
+	createTripCmd *createtripcmduc.UseCase
 	createTrip    *createuc.UseCase
 	getTrip       *getuc.UseCase
 	finishTrip    *finishuc.UseCase
@@ -156,6 +171,40 @@ func newEventsPublisher(cfg *config.Config, c *Container, meter metric.Meter) (*
 		return nil, err
 	}
 	return publisher, nil
+}
+
+func newConsumer(cfg *config.Config, c *Container, meter metric.Meter, uc *useCases) (*kafka.Consumer, error) {
+	handler, err := tripcommands.New(
+		uc.createTripCmd,
+		c.eventsProducer,
+		cfg.Broker.DLQTopic,
+		clock.New(),
+		c.Logger,
+		meter,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return kafka.NewConsumer(
+		kafka.ConsumerConfig{
+			Brokers:        cfg.Broker.Brokers,
+			Group:          cfg.Broker.ConsumerGroup,
+			Topic:          cfg.Broker.CommandsTopic,
+			Concurrency:    cfg.Broker.Concurrency,
+			MaxPollRecords: maxPollRecords,
+			RetryDelay:     consumerRetryDelay,
+			CommitTimeout:  cfg.DB.QueryTimeout,
+			LagInterval:    lagInterval,
+		},
+		handler,
+		c.Logger,
+		kafka.Telemetry{
+			TracerProvider: c.telemetry.TracerProvider,
+			MeterProvider:  c.telemetry.MeterProvider,
+			Propagator:     c.telemetry.Propagator,
+		},
+	)
 }
 
 func newUseCases(cfg *config.Config, c *Container, meter metric.Meter, events *tripevents.Publisher) (*useCases, error) {
@@ -188,8 +237,11 @@ func newUseCases(cfg *config.Config, c *Container, meter metric.Meter, events *t
 	positionRepo := positionrepo.New(c.pool, cfg.DB.QueryTimeout)
 	clk := clock.New()
 
+	createTrip := createuc.New(tripRepo, txManager, clk, c.Logger, tripsCreated)
+
 	return &useCases{
-		createTrip:    createuc.New(tripRepo, txManager, clk, c.Logger, tripsCreated),
+		createTripCmd: createtripcmduc.New(createTrip, commandrepo.New(c.pool, cfg.DB.QueryTimeout), txManager),
+		createTrip:    createTrip,
 		getTrip:       getuc.New(tripRepo),
 		finishTrip:    finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted, events),
 		savePosition:  positionsaveuc.New(tripRepo, positionRepo, c.positionQueue, txManager, clk, positionsSaved),
@@ -280,6 +332,11 @@ func newPositionsPoller(cfg *config.Config, c *Container, meter metric.Meter) er
 
 func (c *Container) Close(ctx context.Context) error {
 	var errs []error
+	if c.Consumer != nil {
+		if err := c.Consumer.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if c.eventsProducer != nil {
 		c.eventsProducer.Close()
 	}

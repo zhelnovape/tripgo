@@ -40,6 +40,10 @@ func run() error {
 		return fmt.Errorf("start positions poller: %w", err)
 	}
 
+	if err := c.Consumer.Start(appCtx); err != nil {
+		return fmt.Errorf("start commands consumer: %w", err)
+	}
+
 	serveErr := serve(ctx, c, cfg.GRPC.Addr)
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
@@ -97,6 +101,10 @@ func shutdown(ctx context.Context, c *container.Container) error {
 
 	if err := c.GRPCServer.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("stop grpc server: %w", err))
+	}
+
+	if err := c.Consumer.Stop(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("stop commands consumer: %w", err))
 	}
 
 	if err := c.PositionsPoller.Stop(ctx); err != nil {
