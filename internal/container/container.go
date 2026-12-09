@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/metric"
+	"google.golang.org/grpc"
 
 	"github.com/zhelnovape/template/internal/config"
 	"github.com/zhelnovape/template/internal/consumer/tripcommands"
@@ -25,6 +26,7 @@ import (
 	finishgrpc "github.com/zhelnovape/template/internal/grpc/trip/finish"
 	getgrpc "github.com/zhelnovape/template/internal/grpc/trip/get"
 	listpositionsgrpc "github.com/zhelnovape/template/internal/grpc/trip/listpositions"
+	watchgrpc "github.com/zhelnovape/template/internal/grpc/trip/watch"
 	"github.com/zhelnovape/template/internal/http/health"
 	"github.com/zhelnovape/template/internal/http/middleware"
 	positionlisthttp "github.com/zhelnovape/template/internal/http/position/list"
@@ -34,6 +36,7 @@ import (
 	finishhttp "github.com/zhelnovape/template/internal/http/trip/finish"
 	gethttp "github.com/zhelnovape/template/internal/http/trip/get"
 	"github.com/zhelnovape/template/internal/infra/clock"
+	"github.com/zhelnovape/template/internal/infra/hub"
 	"github.com/zhelnovape/template/internal/infra/kafka"
 	"github.com/zhelnovape/template/internal/infra/postgres"
 	"github.com/zhelnovape/template/internal/infra/postgres/transaction"
@@ -63,6 +66,7 @@ type Container struct {
 	Server          *http.Server
 	GRPCServer      *grpcserver.Server
 	Consumer        *kafka.Consumer
+	Hub             *hub.Hub
 	Logger          *slog.Logger
 	PositionsPoller *positionsworker.Poller
 	positionQueue   *positionsworker.Queue
@@ -100,6 +104,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		pool:          pool,
 		telemetry:     tel,
 		positionQueue: positionsworker.NewQueue(cfg.Positions.QueueSize),
+		Hub:           hub.New(cfg.GRPC.WatchBuffer),
 	}
 
 	if err := newPositionsPoller(cfg, c, meter); err != nil {
@@ -243,14 +248,18 @@ func newUseCases(cfg *config.Config, c *Container, meter metric.Meter, events *t
 		createTripCmd: createtripcmduc.New(createTrip, commandrepo.New(c.pool, cfg.DB.QueryTimeout), txManager),
 		createTrip:    createTrip,
 		getTrip:       getuc.New(tripRepo),
-		finishTrip:    finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted, events),
-		savePosition:  positionsaveuc.New(tripRepo, positionRepo, c.positionQueue, txManager, clk, positionsSaved),
+		finishTrip:    finishuc.New(tripRepo, txManager, clk, c.Logger, tripsCompleted, events, c.Hub),
+		savePosition:  positionsaveuc.New(tripRepo, positionRepo, c.positionQueue, c.Hub, txManager, clk, positionsSaved),
 		listPositions: positionlistuc.New(tripRepo, positionRepo),
 	}, nil
 }
 
 func newGRPCServer(c *Container, meter metric.Meter, uc *useCases) (*grpcserver.Server, error) {
 	metrics, err := interceptor.Metrics(meter)
+	if err != nil {
+		return nil, err
+	}
+	streamMetrics, err := interceptor.StreamMetrics(meter)
 	if err != nil {
 		return nil, err
 	}
@@ -261,14 +270,23 @@ func newGRPCServer(c *Container, meter metric.Meter, uc *useCases) (*grpcserver.
 		finishgrpc.New(uc.finishTrip, c.Logger),
 		addpositiongrpc.New(uc.savePosition, c.Logger),
 		listpositionsgrpc.New(uc.listPositions, c.Logger),
+		watchgrpc.New(uc.getTrip, c.Hub, c.Logger),
 	)
 
-	return grpcserver.New(svc, c.Logger,
-		interceptor.Tracing(c.telemetry.TracerProvider, c.telemetry.Propagator),
-		metrics,
-		interceptor.Logging(c.Logger),
-		interceptor.Recover(c.Logger),
-	), nil
+	return grpcserver.New(svc, c.Logger, grpcserver.Interceptors{
+		Unary: []grpc.UnaryServerInterceptor{
+			interceptor.Tracing(c.telemetry.TracerProvider, c.telemetry.Propagator),
+			metrics,
+			interceptor.Logging(c.Logger),
+			interceptor.Recover(c.Logger),
+		},
+		Stream: []grpc.StreamServerInterceptor{
+			interceptor.StreamTracing(c.telemetry.TracerProvider, c.telemetry.Propagator),
+			streamMetrics,
+			interceptor.StreamLogging(c.Logger),
+			interceptor.StreamRecover(c.Logger),
+		},
+	}), nil
 }
 
 func newHandler(cfg *config.Config, c *Container, meter metric.Meter, uc *useCases) (http.Handler, error) {

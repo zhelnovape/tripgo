@@ -29,6 +29,7 @@ type deps struct {
 	txManager *MocktxManager
 	clock     *Mockclock
 	events    *MockeventPublisher
+	streams   *MockstreamCloser
 	metrics   *sdkmetric.ManualReader
 	logs      *bytes.Buffer
 }
@@ -42,6 +43,7 @@ func newUseCase(t *testing.T) (*finish.UseCase, deps) {
 		txManager: NewMocktxManager(ctrl),
 		clock:     NewMockclock(ctrl),
 		events:    NewMockeventPublisher(ctrl),
+		streams:   NewMockstreamCloser(ctrl),
 		metrics:   sdkmetric.NewManualReader(),
 		logs:      &bytes.Buffer{},
 	}
@@ -57,7 +59,7 @@ func newUseCase(t *testing.T) (*finish.UseCase, deps) {
 			return fn(ctx)
 		})
 
-	return finish.New(d.repo, d.txManager, d.clock, slog.New(slog.NewJSONHandler(d.logs, nil)), completed, d.events), d
+	return finish.New(d.repo, d.txManager, d.clock, slog.New(slog.NewJSONHandler(d.logs, nil)), completed, d.events, d.streams), d
 }
 
 func (d deps) completedTrips(t *testing.T) int64 {
@@ -112,6 +114,7 @@ func TestUseCase_Execute_Success(t *testing.T) {
 	d.repo.EXPECT().
 		SaveStatusChange(gomock.Any(), active.ID, &fromStatus, trip.StatusCompleted, "trip finished").
 		Return(nil)
+	d.streams.EXPECT().CloseTrip(active.ID)
 	d.events.EXPECT().PublishTripCompleted(gomock.Any(), active).Return(nil)
 
 	got, err := uc.Execute(context.Background(), active.ID)
@@ -134,6 +137,7 @@ func TestUseCase_Execute_PublishFailureDoesNotFailFinish(t *testing.T) {
 	d.clock.EXPECT().Now().Return(finishedAt)
 	d.repo.EXPECT().Finish(gomock.Any(), active).Return(nil)
 	d.repo.EXPECT().SaveStatusChange(gomock.Any(), active.ID, gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+	d.streams.EXPECT().CloseTrip(active.ID)
 	d.events.EXPECT().PublishTripCompleted(gomock.Any(), active).Return(errors.New("broker is down"))
 
 	got, err := uc.Execute(context.Background(), active.ID)
@@ -160,6 +164,7 @@ func TestUseCase_Execute_PublishIgnoresRequestCancellation(t *testing.T) {
 			cancel()
 			return nil
 		})
+	d.streams.EXPECT().CloseTrip(active.ID)
 	d.events.EXPECT().PublishTripCompleted(gomock.Any(), active).
 		DoAndReturn(func(ctx context.Context, _ *trip.Trip) error {
 			return ctx.Err()

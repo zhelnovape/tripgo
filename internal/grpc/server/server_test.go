@@ -62,7 +62,7 @@ func start(t *testing.T, trips *fakeTrips) *env {
 	t.Helper()
 
 	logger := slog.New(slog.DiscardHandler)
-	srv := server.New(trips, logger, interceptor.Recover(logger))
+	srv := server.New(trips, logger, server.Interceptors{Unary: []grpc.UnaryServerInterceptor{interceptor.Recover(logger)}})
 
 	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -89,7 +89,9 @@ func TestServer_TraceContinuesFromClientSpan(t *testing.T) {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
 	propagator := propagation.TraceContext{}
 	logger := slog.New(slog.DiscardHandler)
-	srv := server.New(&fakeTrips{}, logger, interceptor.Tracing(tp, propagator), interceptor.Recover(logger))
+	srv := server.New(&fakeTrips{}, logger, server.Interceptors{
+		Unary: []grpc.UnaryServerInterceptor{interceptor.Tracing(tp, propagator), interceptor.Recover(logger)},
+	})
 
 	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)

@@ -150,6 +150,8 @@ type noopCanceller struct{}
 
 func (noopCanceller) Cancel(uuid.UUID) {}
 
+func (noopCanceller) Publish(*domain.Position) {}
+
 type fixedClock struct{}
 
 func (fixedClock) Now() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }
@@ -159,7 +161,7 @@ func (s *RepositorySuite) TestSaveRollsBackAtomically() {
 	errInsert := errors.New("insert position failed")
 	counter, err := noop.NewMeterProvider().Meter("test").Int64Counter("saved")
 	s.Require().NoError(err)
-	uc := saveusecase.New(s.trips, failingPositionSaver{err: errInsert}, noopCanceller{}, s.txManager, fixedClock{}, counter)
+	uc := saveusecase.New(s.trips, failingPositionSaver{err: errInsert}, noopCanceller{}, noopCanceller{}, s.txManager, fixedClock{}, counter)
 
 	_, err = uc.Execute(context.Background(), model.SavePosition{
 		TripID:     tr.ID,

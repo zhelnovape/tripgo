@@ -26,4 +26,8 @@ type (
 	listPositionsHandler interface {
 		Handle(ctx context.Context, req *tripv1.ListPositionsRequest) (*tripv1.ListPositionsResponse, error)
 	}
+
+	watchHandler interface {
+		Handle(ctx context.Context, req *tripv1.WatchTripPositionsRequest, send func(*tripv1.Position) error) error
+	}
 )

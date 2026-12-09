@@ -13,6 +13,34 @@ import (
 )
 
 func Metrics(meter metric.Meter) (grpc.UnaryServerInterceptor, error) {
+	record, err := newRecorder(meter)
+	if err != nil {
+		return nil, err
+	}
+
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		start := time.Now()
+		resp, err := handler(ctx, req)
+		record(ctx, info.FullMethod, start, err)
+		return resp, err
+	}, nil
+}
+
+func StreamMetrics(meter metric.Meter) (grpc.StreamServerInterceptor, error) {
+	record, err := newRecorder(meter)
+	if err != nil {
+		return nil, err
+	}
+
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		start := time.Now()
+		err := handler(srv, ss)
+		record(ss.Context(), info.FullMethod, start, err)
+		return err
+	}, nil
+}
+
+func newRecorder(meter metric.Meter) (func(ctx context.Context, fullMethod string, start time.Time, err error), error) {
 	duration, err := meter.Float64Histogram(
 		"rpc.server.duration",
 		metric.WithUnit("s"),
@@ -23,14 +51,10 @@ func Metrics(meter metric.Meter) (grpc.UnaryServerInterceptor, error) {
 		return nil, fmt.Errorf("create rpc server duration histogram: %w", err)
 	}
 
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		start := time.Now()
-		resp, err := handler(ctx, req)
-
+	return func(ctx context.Context, fullMethod string, start time.Time, err error) {
 		duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
-			attribute.String("rpc.method", strings.TrimPrefix(info.FullMethod, "/")),
+			attribute.String("rpc.method", strings.TrimPrefix(fullMethod, "/")),
 			attribute.Int("rpc.grpc.status_code", int(status.Code(err))),
 		))
-		return resp, err
 	}, nil
 }

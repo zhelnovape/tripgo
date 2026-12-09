@@ -99,6 +99,8 @@ func shutdown(ctx context.Context, c *container.Container) error {
 		c.Logger.Info("server stopped gracefully")
 	}
 
+	c.Hub.Close()
+
 	if err := c.GRPCServer.Shutdown(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("stop grpc server: %w", err))
 	}

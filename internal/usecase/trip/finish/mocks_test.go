@@ -162,6 +162,42 @@ func (mr *MockclockMockRecorder) Now() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Now", reflect.TypeOf((*Mockclock)(nil).Now))
 }
 
+// MockstreamCloser is a mock of streamCloser interface.
+type MockstreamCloser struct {
+	ctrl     *gomock.Controller
+	recorder *MockstreamCloserMockRecorder
+	isgomock struct{}
+}
+
+// MockstreamCloserMockRecorder is the mock recorder for MockstreamCloser.
+type MockstreamCloserMockRecorder struct {
+	mock *MockstreamCloser
+}
+
+// NewMockstreamCloser creates a new mock instance.
+func NewMockstreamCloser(ctrl *gomock.Controller) *MockstreamCloser {
+	mock := &MockstreamCloser{ctrl: ctrl}
+	mock.recorder = &MockstreamCloserMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockstreamCloser) EXPECT() *MockstreamCloserMockRecorder {
+	return m.recorder
+}
+
+// CloseTrip mocks base method.
+func (m *MockstreamCloser) CloseTrip(tripID uuid.UUID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "CloseTrip", tripID)
+}
+
+// CloseTrip indicates an expected call of CloseTrip.
+func (mr *MockstreamCloserMockRecorder) CloseTrip(tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTrip", reflect.TypeOf((*MockstreamCloser)(nil).CloseTrip), tripID)
+}
+
 // MockeventPublisher is a mock of eventPublisher interface.
 type MockeventPublisher struct {
 	ctrl     *gomock.Controller

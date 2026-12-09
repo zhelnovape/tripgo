@@ -30,3 +30,22 @@ func Recover(logger *slog.Logger) grpc.UnaryServerInterceptor {
 		return handler(ctx, req)
 	}
 }
+
+func StreamRecover(logger *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+
+			logger.ErrorContext(ss.Context(), "panic recovered",
+				"panic", fmt.Sprint(rec),
+				"stack", string(debug.Stack()),
+			)
+			err = grpcerror.Status(fmt.Errorf("panic recovered: %v", rec))
+		}()
+
+		return handler(srv, ss)
+	}
+}

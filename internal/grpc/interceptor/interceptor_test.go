@@ -173,3 +173,116 @@ func TestTracing_ClientErrorIsNotSpanError(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, "Unset", spans[0].Status().Code.String())
 }
+
+var streamInfo = &grpc.StreamServerInfo{FullMethod: "/tripgo.trip.v1.TripService/WatchTripPositions", IsServerStream: true}
+
+type fakeStream struct {
+	grpc.ServerStream
+
+	ctx context.Context
+}
+
+func (f *fakeStream) Context() context.Context { return f.ctx }
+
+func TestStreamRecover(t *testing.T) {
+	t.Parallel()
+
+	var logs bytes.Buffer
+	intercept := interceptor.StreamRecover(slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	err := intercept(nil, &fakeStream{ctx: context.Background()}, streamInfo, func(any, grpc.ServerStream) error {
+		panic("boom")
+	})
+
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.NotContains(t, err.Error(), "boom")
+	assert.Contains(t, logs.String(), "panic recovered")
+}
+
+func TestStreamRecover_PassesThrough(t *testing.T) {
+	t.Parallel()
+
+	intercept := interceptor.StreamRecover(slog.New(slog.DiscardHandler))
+	want := status.Error(codes.NotFound, "x")
+
+	err := intercept(nil, &fakeStream{ctx: context.Background()}, streamInfo, func(any, grpc.ServerStream) error {
+		return want
+	})
+
+	assert.Equal(t, want, err)
+}
+
+func TestStreamLogging(t *testing.T) {
+	t.Parallel()
+
+	var logs bytes.Buffer
+	intercept := interceptor.StreamLogging(slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	err := intercept(nil, &fakeStream{ctx: context.Background()}, streamInfo, func(any, grpc.ServerStream) error {
+		return status.Error(codes.ResourceExhausted, "slow")
+	})
+	require.Error(t, err)
+
+	var record map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &record))
+	assert.Equal(t, "INFO", record["level"])
+	assert.Equal(t, "ResourceExhausted", record["code"])
+	assert.Equal(t, "tripgo.trip.v1.TripService/WatchTripPositions", record["method"])
+}
+
+func TestStreamMetrics(t *testing.T) {
+	t.Parallel()
+
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	intercept, err := interceptor.StreamMetrics(provider.Meter("test"))
+	require.NoError(t, err)
+
+	require.NoError(t, intercept(nil, &fakeStream{ctx: context.Background()}, streamInfo, func(any, grpc.ServerStream) error {
+		return nil
+	}))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+
+	m := rm.ScopeMetrics[0].Metrics[0]
+	assert.Equal(t, "rpc.server.duration", m.Name)
+	hist, ok := m.Data.(metricdata.Histogram[float64])
+	require.True(t, ok)
+	require.Len(t, hist.DataPoints, 1)
+	method, _ := hist.DataPoints[0].Attributes.Value("rpc.method")
+	assert.Equal(t, "tripgo.trip.v1.TripService/WatchTripPositions", method.AsString())
+}
+
+func TestStreamTracing_ContinuesIncomingTraceAndPassesSpanToHandler(t *testing.T) {
+	t.Parallel()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	propagator := propagation.TraceContext{}
+	intercept := interceptor.StreamTracing(provider, propagator)
+
+	traceID := trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	spanID := trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8}
+	parent := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: traceID, SpanID: spanID, TraceFlags: trace.FlagsSampled, Remote: true,
+	}))
+	md := metadata.MD{}
+	propagator.Inject(parent, telemetry.MetadataCarrier(md))
+	ctx := metadata.NewIncomingContext(context.Background(), md)
+
+	err := intercept(nil, &fakeStream{ctx: ctx}, streamInfo, func(_ any, ss grpc.ServerStream) error {
+		assert.Equal(t, traceID, trace.SpanContextFromContext(ss.Context()).TraceID())
+		return nil
+	})
+	require.NoError(t, err)
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	assert.Equal(t, traceID, spans[0].SpanContext().TraceID())
+	assert.Equal(t, spanID, spans[0].Parent().SpanID())
+	assert.Equal(t, trace.SpanKindServer, spans[0].SpanKind())
+	assert.Equal(t, "tripgo.trip.v1.TripService/WatchTripPositions", spans[0].Name())
+}

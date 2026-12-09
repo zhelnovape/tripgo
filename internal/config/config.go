@@ -42,7 +42,8 @@ type HTTP struct {
 }
 
 type GRPC struct {
-	Addr string
+	Addr        string
+	WatchBuffer int
 }
 
 type Broker struct {
@@ -90,6 +91,9 @@ func Load() (*Config, error) {
 	}
 
 	if cfg.GRPC.Addr, err = getStrOrErr("GRPC_ADDR"); err != nil {
+		return nil, err
+	}
+	if cfg.GRPC.WatchBuffer, err = getPositiveIntOrDefault("GRPC_WATCH_BUFFER", 32); err != nil {
 		return nil, err
 	}
 

@@ -15,14 +15,22 @@ import (
 	tripv1 "github.com/zhelnovape/template/internal/generated/trip/v1"
 )
 
+type Interceptors struct {
+	Unary  []grpc.UnaryServerInterceptor
+	Stream []grpc.StreamServerInterceptor
+}
+
 type Server struct {
 	grpc   *grpc.Server
 	health *health.Server
 	logger *slog.Logger
 }
 
-func New(trips tripv1.TripServiceServer, logger *slog.Logger, interceptors ...grpc.UnaryServerInterceptor) *Server {
-	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(interceptors...))
+func New(trips tripv1.TripServiceServer, logger *slog.Logger, interceptors Interceptors) *Server {
+	srv := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(interceptors.Unary...),
+		grpc.ChainStreamInterceptor(interceptors.Stream...),
+	)
 
 	tripv1.RegisterTripServiceServer(srv, trips)
 

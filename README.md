@@ -111,6 +111,7 @@ make run 2>&1 | tee service.log
 | ``PUSH_ADMIN_URL`` | Админка заглушки Push Service, нужна только для ручной проверки |
 | ``PUSH_REQUEST_TIMEOUT`` | Таймаут одного вызова Push Service, по умолчанию `1s` |
 | ``GRPC_ADDR`` | Адрес gRPC-сервера, обязательная (`:9091`) |
+| ``GRPC_WATCH_BUFFER`` | Размер буфера одного подписчика `WatchTripPositions`, по умолчанию `32`; при переполнении подписчик отключается |
 | ``BROKER_BROKERS`` | Адреса брокера через запятую, обязательная; записывает `tripgoctl` в `.env` |
 | ``BROKER_PUBLISH_TIMEOUT`` | Таймаут публикации одного сообщения, по умолчанию `3s`, не меньше `1s` (ограничение franz-go) |
 | ``TRIP_EVENTS_TOPIC`` | Топик событий, обязательная (`trip.events.v1`) |
@@ -147,10 +148,10 @@ internal/
     health/, ready/          служебные ручки
     response/                запись JSON-ответов
   grpc/                      транспорт gRPC
-    trip/create|get|finish|addposition|listpositions/  обработчики, по пакету на метод
+    trip/create|get|finish|addposition|listpositions|watch/  обработчики, по пакету на метод
     trip/                    конвертация proto ↔ домен, разбор идентификаторов
     grpcerror/               перевод ошибки в код gRPC — одно место на весь сервис
-    interceptor/             Tracing → Metrics → Logging → Recover (сервер), Tracing и Metrics (клиент)
+    interceptor/             Tracing → Metrics → Logging → Recover (сервер, unary и stream), Tracing и Metrics (клиент)
     service/                 собирает пять обработчиков в TripServiceServer
     server/                  grpc.Server, health, reflection, GracefulStop
     grpctest/                общие заготовки для тестов обработчиков
@@ -163,6 +164,7 @@ internal/
   gateway/tripevents/        сборка и публикация TripCompletedEvent
   infra/
     kafka/                   producer, consumer, перенос trace context в заголовки
+    hub/                     подписчики на координаты поездки для WatchTripPositions
     postgres/                пул pgx и трейсер запросов
     postgres/transaction/    менеджер транзакций
     telemetry/               OpenTelemetry и логгер slog
@@ -622,6 +624,7 @@ rpk group describe trip-service --brokers "$BROKER_BROKERS"
 | `FinishTrip` | `POST /api/v1/trips/{tripId}/finish` | завершает поездку и публикует событие |
 | `AddPosition` | `POST /api/v1/trips/{tripId}/positions` | сохраняет координату |
 | `ListPositions` | `GET /api/v1/trips/{tripId}/positions` | отдаёт маршрут |
+| `WatchTripPositions` | — | server-streaming: присылает координаты поездки по мере сохранения (со звёздочкой) |
 
 Контракт: время — `google.protobuf.Timestamp`, статус — `enum` с `TRIP_STATUS_UNSPECIFIED = 0`, деньги — `int64`, нумерация сплошная, `optional bool` нет.
 
@@ -741,7 +744,7 @@ rpk group describe trip-service --brokers "$BROKER_BROKERS"
 Порядок в `cmd/service/main.go`, все шаги делят бюджет `SHUTDOWN_TIMEOUT`:
 
 1. `Server.Shutdown` — HTTP;
-2. `GRPCServer.Shutdown` — health становится `NOT_SERVING`, затем `GracefulStop`; по истечении бюджета `Stop`;
+2. `Hub.Close` и `GRPCServer.Shutdown` — открытые потоки `WatchTripPositions` завершаются с `UNAVAILABLE`, health становится `NOT_SERVING`, затем `GracefulStop`; по истечении бюджета `Stop`. Без `Hub.Close` `GracefulStop` ждал бы потоки до конца бюджета;
 3. `Consumer.Stop` — раньше `Close`, чтобы не принимать новую работу, пока закрывается база;
 4. `PositionsPoller.Stop`;
 5. `Container.Close` — producer, клиент Push Service, пул БД, телеметрия.
@@ -786,6 +789,44 @@ Consumer идёт перед закрытием producer'а: ему нужен p
 - Kafka: producer создаёт спан `publish` с `messaging.destination.name` и пишет контекст в заголовки сообщения, consumer достаёт его из заголовков и создаёт `consume` как дочерний спан (`kafka.HeaderCarrier`). Всё, что обработчик делает с контекстом дальше (запросы в бд, отправка в DLQ), попадает в тот же трейс.
 
 В Jaeger по одному `trace_id` видна цепочка `publish → consume → INSERT trips`. Это проверяет `TestIntegration_TraceContinuesFromPublishThroughConsumeToDatabase`: у `consume` родитель `publish`, у спанов бд родитель `consume`. Для gRPC то же проверяет `TestServer_TraceContinuesFromClientSpan`. Сообщение, которое вы кладёте через Redpanda Console, `traceparent` не содержит, поэтому для него `consume` становится корнем нового трейса.
+
+### WatchTripPositions (со звёздочкой)
+
+`rpc WatchTripPositions(WatchTripPositionsRequest) returns (stream Position)`: клиент подписывается на поездку и получает координаты по мере сохранения, а не опрашивает ручку.
+
+```
+ AddPosition / POST positions                    FinishTrip / POST finish
+        |  после коммита                                |  после коммита
+        v                                               v
+  Hub.Publish(position)                          Hub.CloseTrip(tripID)
+        |                                               |
+        +--> подписчик A: буфер GRPC_WATCH_BUFFER --> горутина запроса --> stream.Send
+        +--> подписчик B: свой буфер              --> горутина запроса --> stream.Send
+```
+
+`internal/infra/hub` держит `map[tripID]set[*Subscription]` под мьютексом. Подписчик — буферизованный канал, отдельный на каждый запрос, а своей горутины у hub нет: стрим обслуживает горутина gRPC-запроса, которая читает канал в `select` вместе с `ctx.Done()`.
+
+- **Все подписчики получают точку.** `Publish` кладёт её в канал каждого подписчика поездки.
+- **Медленный клиент.** `Publish` пишет в канал только неблокирующим `select`. Если буфер полон, подписчик удаляется, канал закрывается, а стрим заканчивается кодом `RESOURCE_EXHAUSTED`. Остальные подписчики и `AddPosition` ничего не замечают, память ограничена `GRPC_WATCH_BUFFER` сообщений на подписчика. Снятие подписчика и закрытие канала идут под тем же мьютексом, что и отправка, поэтому паники «send on closed channel» нет.
+- **Завершение поездки.** Usecase `finish` после коммита вызывает `CloseTrip`: каналы закрываются, обработчики возвращают `OK`, клиент получает `io.EOF`.
+- **Отвал клиента.** Контекст запроса отменяется, обработчик выходит из цикла, `defer sub.Close()` снимает подписку. Горутина на отвалившегося клиента не остаётся, это проверяют `goleak` и тесты.
+- **Остановка сервиса.** `Hub.Close` завершает все потоки с `UNAVAILABLE` и не принимает новых подписок. Вызывается перед `GracefulStop`.
+- **Гонка подписки и завершения.** Обработчик сначала подписывается, потом читает поездку: завершение между этими шагами закроет подписку, и точки не теряются. Подписка на уже завершённую поездку даёт `FAILED_PRECONDITION`, на несуществующую `NOT_FOUND`.
+- **Interceptor'ы.** Для стримов добавлены `StreamTracing`, `StreamMetrics`, `StreamLogging`, `StreamRecover` с тем же порядком, что у unary. Метрика `rpc.server.duration` для стрима — время жизни подписки.
+
+Ограничения: подписчик получает только точки, сохранённые после подписки, прошлый маршрут берётся через `ListPositions`. Точка, чей коммит произошёл до `finish`, но публикация позже `CloseTrip`, подписчику не придёт. Hub в памяти одного процесса: при нескольких подах подписчик увидит только точки, сохранённые на его поде (это решает вариант C ЛР 5 через брокер).
+
+Проверка вручную:
+
+```bash
+grpcurl -plaintext -d '{"trip_id":"'$TRIP_ID'"}' localhost:9091 tripgo.trip.v1.TripService/WatchTripPositions
+# в другом терминале
+curl -sS -X POST localhost:8080/api/v1/trips/$TRIP_ID/positions -H 'content-type: application/json' \
+  -d "{\"coordinates\":{\"latitude\":59.93,\"longitude\":30.33},\"recorded_at\":\"$(date -u +%FT%TZ)\"}"
+curl -sS -X POST localhost:8080/api/v1/trips/$TRIP_ID/finish   # поток в первом терминале закрывается
+```
+
+Тесты: `internal/infra/hub` (несколько подписчиков, порядок, медленный подписчик, `CloseTrip`, `Close`, гонки под `-race`), `internal/grpc/trip/watch` (ошибки, стрим до завершения, отвал клиента, медленный клиент, остановка), `internal/grpc/server/stream_test.go` (настоящий gRPC: два клиента, `io.EOF` по завершении, отмена клиента, отключение медленного клиента при том, что быстрый продолжает получать точки, остановка, паника), тесты stream-interceptor'ов и usecase'ов `save`/`finish`. Во всех пакетах `goleak`.
 
 ### Упрощения
 

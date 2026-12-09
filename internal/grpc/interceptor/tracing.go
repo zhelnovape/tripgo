@@ -22,30 +22,55 @@ func Tracing(tp trace.TracerProvider, propagator propagation.TextMapPropagator) 
 	tracer := tp.Tracer(tracerName)
 
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if md, ok := metadata.FromIncomingContext(ctx); ok {
-			ctx = propagator.Extract(ctx, telemetry.MetadataCarrier(md))
-		}
-
-		service, method := splitMethod(info.FullMethod)
-		ctx, span := tracer.Start(ctx, service+"/"+method,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(
-				attribute.String("rpc.system", "grpc"),
-				attribute.String("rpc.service", service),
-				attribute.String("rpc.method", method),
-			),
-		)
+		ctx, span := startServerSpan(ctx, tracer, propagator, info.FullMethod)
 		defer span.End()
 
 		resp, err := handler(ctx, req)
-
-		code := status.Code(err)
-		span.SetAttributes(attribute.Int("rpc.grpc.status_code", int(code)))
-		if isServerFault(code) {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, code.String())
-		}
+		finishServerSpan(span, err)
 		return resp, err
+	}
+}
+
+func StreamTracing(tp trace.TracerProvider, propagator propagation.TextMapPropagator) grpc.StreamServerInterceptor {
+	tracer := tp.Tracer(tracerName)
+
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		ctx, span := startServerSpan(ss.Context(), tracer, propagator, info.FullMethod)
+		defer span.End()
+
+		err := handler(srv, &contextStream{ServerStream: ss, ctx: ctx})
+		finishServerSpan(span, err)
+		return err
+	}
+}
+
+func startServerSpan(
+	ctx context.Context,
+	tracer trace.Tracer,
+	propagator propagation.TextMapPropagator,
+	fullMethod string,
+) (context.Context, trace.Span) {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		ctx = propagator.Extract(ctx, telemetry.MetadataCarrier(md))
+	}
+
+	service, method := splitMethod(fullMethod)
+	return tracer.Start(ctx, service+"/"+method,
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(
+			attribute.String("rpc.system", "grpc"),
+			attribute.String("rpc.service", service),
+			attribute.String("rpc.method", method),
+		),
+	)
+}
+
+func finishServerSpan(span trace.Span, err error) {
+	code := status.Code(err)
+	span.SetAttributes(attribute.Int("rpc.grpc.status_code", int(code)))
+	if isServerFault(code) {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, code.String())
 	}
 }
 
