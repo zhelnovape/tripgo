@@ -8,6 +8,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -78,6 +82,47 @@ func (e *env) shutdown(t *testing.T) {
 
 	require.NoError(t, e.srv.Shutdown(context.Background()))
 	require.NoError(t, <-e.served)
+}
+
+func TestServer_TraceContinuesFromClientSpan(t *testing.T) {
+	spans := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	propagator := propagation.TraceContext{}
+	logger := slog.New(slog.DiscardHandler)
+	srv := server.New(&fakeTrips{}, logger, interceptor.Tracing(tp, propagator), interceptor.Recover(logger))
+
+	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(interceptor.ClientTracing(tp, propagator)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, root := tp.Tracer("test").Start(context.Background(), "caller")
+	_, err = tripv1.NewTripServiceClient(conn).GetTrip(ctx, &tripv1.GetTripRequest{TripId: "x"})
+	root.End()
+	require.NoError(t, err)
+
+	byKind := map[trace.SpanKind]sdktrace.ReadOnlySpan{}
+	for _, span := range spans.Ended() {
+		byKind[span.SpanKind()] = span
+	}
+	client, serverSpan := byKind[trace.SpanKindClient], byKind[trace.SpanKindServer]
+	require.NotNil(t, client)
+	require.NotNil(t, serverSpan)
+
+	assert.Equal(t, root.SpanContext().TraceID(), client.SpanContext().TraceID())
+	assert.Equal(t, root.SpanContext().TraceID(), serverSpan.SpanContext().TraceID())
+	assert.Equal(t, root.SpanContext().SpanID(), client.Parent().SpanID())
+	assert.Equal(t, client.SpanContext().SpanID(), serverSpan.Parent().SpanID())
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+	require.NoError(t, <-served)
 }
 
 func TestServer_Health(t *testing.T) {

@@ -18,10 +18,12 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/zhelnovape/template/internal/consumer/tripcommands"
 	"github.com/zhelnovape/template/internal/infra/clock"
 	"github.com/zhelnovape/template/internal/infra/kafka"
+	"github.com/zhelnovape/template/internal/infra/postgres"
 	"github.com/zhelnovape/template/internal/infra/postgres/transaction"
 	commandrepo "github.com/zhelnovape/template/internal/repository/command"
 	triprepo "github.com/zhelnovape/template/internal/repository/trip"
@@ -48,9 +50,12 @@ func (h settledHandler) Handle(ctx context.Context, rec kafka.Record) error {
 }
 
 type integrationEnv struct {
-	pool    *pgxpool.Pool
-	brokers []string
-	settled chan struct{}
+	pool     *pgxpool.Pool
+	brokers  []string
+	settled  chan struct{}
+	producer *kafka.Producer
+	tp       *sdktrace.TracerProvider
+	spans    *tracetest.SpanRecorder
 }
 
 func setup(t *testing.T) *integrationEnv {
@@ -62,7 +67,17 @@ func setup(t *testing.T) *integrationEnv {
 	}
 	require.NotEmpty(t, databaseURL, "set TEST_DATABASE_URL or DATABASE_URL")
 
-	pool, err := pgxpool.New(context.Background(), databaseURL)
+	spans := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	mp := sdkmetric.NewMeterProvider()
+
+	queryTracer, err := postgres.NewQueryTracer(tp, mp)
+	require.NoError(t, err)
+	poolConfig, err := pgxpool.ParseConfig(databaseURL)
+	require.NoError(t, err)
+	poolConfig.ConnConfig.Tracer = queryTracer
+
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolConfig)
 	require.NoError(t, err)
 	require.NoError(t, pool.Ping(context.Background()))
 	t.Cleanup(pool.Close)
@@ -74,8 +89,8 @@ func setup(t *testing.T) *integrationEnv {
 
 	logger := slog.New(slog.DiscardHandler)
 	tel := kafka.Telemetry{
-		TracerProvider: sdktrace.NewTracerProvider(),
-		MeterProvider:  sdkmetric.NewMeterProvider(),
+		TracerProvider: tp,
+		MeterProvider:  mp,
 		Propagator:     propagation.TraceContext{},
 	}
 	meter := tel.MeterProvider.Meter("test")
@@ -113,7 +128,7 @@ func setup(t *testing.T) *integrationEnv {
 	require.NoError(t, consumer.Start(context.Background()))
 	t.Cleanup(func() { require.NoError(t, consumer.Stop(context.Background())) })
 
-	return &integrationEnv{pool: pool, brokers: brokers, settled: settled}
+	return &integrationEnv{pool: pool, brokers: brokers, settled: settled, producer: producer, tp: tp, spans: spans}
 }
 
 func (e *integrationEnv) send(t *testing.T, driverID uuid.UUID, value string) {
@@ -259,5 +274,47 @@ func TestIntegration_BusyDriverGoesToDLQ(t *testing.T) {
 		if h.Key == "dlq.reason" {
 			assert.Equal(t, "driver_busy", string(h.Value))
 		}
+	}
+}
+
+func TestIntegration_TraceContinuesFromPublishThroughConsumeToDatabase(t *testing.T) {
+	e := setup(t)
+	driverID, commandID := uuid.New(), uuid.New()
+	e.cleanup(t, driverID)
+
+	ctx, root := e.tp.Tracer("test").Start(context.Background(), "request")
+	err := e.producer.Publish(ctx, kafka.Message{
+		Topic: topic,
+		Key:   []byte(driverID.String()),
+		Value: []byte(validPayload(commandID, driverID)),
+	})
+	root.End()
+	require.NoError(t, err)
+	e.awaitSettled(t)
+
+	traceID := root.SpanContext().TraceID()
+	byName := map[string]sdktrace.ReadOnlySpan{}
+	var dbSpans []sdktrace.ReadOnlySpan
+	for _, span := range e.spans.Ended() {
+		if span.SpanContext().TraceID() != traceID {
+			continue
+		}
+		byName[span.Name()] = span
+		for _, kv := range span.Attributes() {
+			if string(kv.Key) == "db.collection.name" && kv.Value.AsString() == "trips" {
+				dbSpans = append(dbSpans, span)
+			}
+		}
+	}
+
+	publish, consume := byName["publish"], byName["consume"]
+	require.NotNil(t, publish, "publish span is missing in the trace")
+	require.NotNil(t, consume, "consume span is missing in the trace")
+	assert.Equal(t, root.SpanContext().SpanID(), publish.Parent().SpanID())
+	assert.Equal(t, publish.SpanContext().SpanID(), consume.Parent().SpanID())
+
+	require.NotEmpty(t, dbSpans, "no database spans in the trace")
+	for _, span := range dbSpans {
+		assert.Equal(t, consume.SpanContext().SpanID(), span.Parent().SpanID(), span.Name())
 	}
 }

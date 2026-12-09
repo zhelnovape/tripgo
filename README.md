@@ -778,6 +778,15 @@ Consumer идёт перед закрытием producer'а: ему нужен p
 
 Интеграционный тест consumer'а гоняет настоящую базу и встроенный брокер `kfake`. На настоящем Redpanda он не запускался.
 
+### Сквозная трассировка (со звёздочкой)
+
+Контекст идёт по `W3C TraceContext`, ручного проброса `trace_id` строкой в теле нет:
+
+- gRPC: клиентский interceptor кладёт `traceparent` в метаданные, серверный достаёт его (`telemetry.MetadataCarrier`, `interceptor.ClientTracing` и `interceptor.Tracing`);
+- Kafka: producer создаёт спан `publish` с `messaging.destination.name` и пишет контекст в заголовки сообщения, consumer достаёт его из заголовков и создаёт `consume` как дочерний спан (`kafka.HeaderCarrier`). Всё, что обработчик делает с контекстом дальше (запросы в бд, отправка в DLQ), попадает в тот же трейс.
+
+В Jaeger по одному `trace_id` видна цепочка `publish → consume → INSERT trips`. Это проверяет `TestIntegration_TraceContinuesFromPublishThroughConsumeToDatabase`: у `consume` родитель `publish`, у спанов бд родитель `consume`. Для gRPC то же проверяет `TestServer_TraceContinuesFromClientSpan`. Сообщение, которое вы кладёте через Redpanda Console, `traceparent` не содержит, поэтому для него `consume` становится корнем нового трейса.
+
 ### Упрощения
 
 - Ретраев нет: любая необработанная команда уезжает в DLQ, в том числе из-за моргнувшей базы.
