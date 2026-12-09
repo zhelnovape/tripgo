@@ -13,3 +13,8 @@ type CreateTrip struct {
 	End      trip.Point
 	Price    int64
 }
+
+type CreateTripCommand struct {
+	CommandID uuid.UUID
+	Trip      CreateTrip
+}

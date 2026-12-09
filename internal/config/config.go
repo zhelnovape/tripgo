@@ -3,14 +3,16 @@ package config
 import (
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
 	HTTP            HTTP
+	GRPC            GRPC
+	Broker          Broker
 	LogLevel        string
 	ShutdownTimeout time.Duration
 	DB              Database
@@ -27,7 +29,7 @@ type Positions struct {
 }
 
 type Push struct {
-	HTTPURL        string
+	GRPCAddr       string
 	RequestTimeout time.Duration
 }
 
@@ -37,6 +39,21 @@ type HTTP struct {
 	ReadHeaderTimeout time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
+}
+
+type GRPC struct {
+	Addr        string
+	WatchBuffer int
+}
+
+type Broker struct {
+	Brokers        []string
+	PublishTimeout time.Duration
+	EventsTopic    string
+	CommandsTopic  string
+	DLQTopic       string
+	ConsumerGroup  string
+	Concurrency    int
 }
 
 type Database struct {
@@ -70,6 +87,13 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if cfg.HTTP.IdleTimeout, err = getDurOrErr("HTTP_IDLE_TIMEOUT"); err != nil {
+		return nil, err
+	}
+
+	if cfg.GRPC.Addr, err = getStrOrErr("GRPC_ADDR"); err != nil {
+		return nil, err
+	}
+	if cfg.GRPC.WatchBuffer, err = getPositiveIntOrDefault("GRPC_WATCH_BUFFER", 32); err != nil {
 		return nil, err
 	}
 
@@ -121,6 +145,9 @@ func Load() (*Config, error) {
 	if err := loadPositions(cfg); err != nil {
 		return nil, err
 	}
+	if err := loadBroker(cfg); err != nil {
+		return nil, err
+	}
 
 	return cfg, nil
 }
@@ -140,7 +167,7 @@ func loadPositions(cfg *Config) error {
 	if cfg.Positions.QueueSize, err = getPositiveIntOrDefault("POSITION_QUEUE_SIZE", 100); err != nil {
 		return err
 	}
-	if cfg.Push.HTTPURL, err = getURLOrErr("PUSH_HTTP_URL"); err != nil {
+	if cfg.Push.GRPCAddr, err = getStrOrErr("PUSH_GRPC_ADDR"); err != nil {
 		return err
 	}
 	if cfg.Push.RequestTimeout, err = getDurOrDefault("PUSH_REQUEST_TIMEOUT", time.Second); err != nil {
@@ -149,17 +176,42 @@ func loadPositions(cfg *Config) error {
 	return nil
 }
 
-func getURLOrErr(varEnv string) (string, error) {
-	val, err := getStrOrErr(varEnv)
+func loadBroker(cfg *Config) error {
+	brokers, err := getStrOrErr("BROKER_BROKERS")
 	if err != nil {
-		return "", err
+		return err
+	}
+	for _, b := range strings.Split(brokers, ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			cfg.Broker.Brokers = append(cfg.Broker.Brokers, b)
+		}
+	}
+	if len(cfg.Broker.Brokers) == 0 {
+		return fmt.Errorf("BROKER_BROKERS must contain at least one address, got %q", brokers)
 	}
 
-	u, err := url.Parse(val)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("%s must be an absolute http(s) URL, got %q", varEnv, val)
+	if cfg.Broker.PublishTimeout, err = getDurOrDefault("BROKER_PUBLISH_TIMEOUT", 3*time.Second); err != nil {
+		return err
 	}
-	return val, nil
+	if cfg.Broker.PublishTimeout < time.Second {
+		return fmt.Errorf("BROKER_PUBLISH_TIMEOUT must be at least 1s, got %s", cfg.Broker.PublishTimeout)
+	}
+	if cfg.Broker.EventsTopic, err = getStrOrErr("TRIP_EVENTS_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.Broker.CommandsTopic, err = getStrOrErr("TRIP_COMMANDS_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.Broker.DLQTopic, err = getStrOrErr("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.Broker.ConsumerGroup, err = getStrOrErr("CONSUMER_GROUP"); err != nil {
+		return err
+	}
+	if cfg.Broker.Concurrency, err = getPositiveIntOrDefault("CONSUMER_CONCURRENCY", 4); err != nil {
+		return err
+	}
+	return nil
 }
 
 func getDurOrDefault(varEnv string, def time.Duration) (time.Duration, error) {

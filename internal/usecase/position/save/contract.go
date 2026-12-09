@@ -24,6 +24,10 @@ type (
 		Cancel(tripID uuid.UUID)
 	}
 
+	positionPublisher interface {
+		Publish(p *trip.Position)
+	}
+
 	txManager interface {
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
 	}

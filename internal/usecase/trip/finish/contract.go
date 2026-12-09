@@ -24,4 +24,12 @@ type (
 	clock interface {
 		Now() time.Time
 	}
+
+	streamCloser interface {
+		CloseTrip(tripID uuid.UUID)
+	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, t *trip.Trip) error
+	}
 )

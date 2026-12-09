@@ -2,29 +2,28 @@ package push
 
 import (
 	"fmt"
-	"net/http"
+
+	"google.golang.org/grpc/codes"
 )
 
-type StatusError struct {
-	StatusCode int
+type CallError struct {
+	Code codes.Code
+	Err  error
 }
 
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("push service responded %d %s", e.StatusCode, http.StatusText(e.StatusCode))
+func (e *CallError) Error() string {
+	return fmt.Sprintf("push service call failed with code %s: %v", e.Code, e.Err)
 }
 
-func (e *StatusError) Temporary() bool {
-	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= http.StatusInternalServerError
-}
-
-type TransportError struct {
-	Err error
-}
-
-func (e *TransportError) Error() string {
-	return "push service transport: " + e.Err.Error()
-}
-
-func (e *TransportError) Unwrap() error {
+func (e *CallError) Unwrap() error {
 	return e.Err
+}
+
+func (e *CallError) Temporary() bool {
+	switch e.Code {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	default:
+		return false
+	}
 }
