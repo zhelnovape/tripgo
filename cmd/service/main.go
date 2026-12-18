@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"log/slog"
+	"net"
 	"net/http"
 	"os/signal"
 	"syscall"
@@ -40,7 +40,11 @@ func run() error {
 		return fmt.Errorf("start positions poller: %w", err)
 	}
 
-	serveErr := serve(ctx, c.Server, c.Logger)
+	if err := c.Consumer.Start(appCtx); err != nil {
+		return fmt.Errorf("start commands consumer: %w", err)
+	}
+
+	serveErr := serve(ctx, c, cfg.GRPC.Addr)
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
 	defer cancel()
@@ -56,23 +60,33 @@ func run() error {
 	return serveErr
 }
 
-func serve(ctx context.Context, srv *http.Server, logger *slog.Logger) error {
-	srvErr := make(chan error, 1)
+func serve(ctx context.Context, c *container.Container, grpcAddr string) error {
+	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcAddr)
+	if err != nil {
+		return fmt.Errorf("listen grpc: %w", err)
+	}
+
+	srvErr := make(chan error, 2)
 
 	go func() {
-		logger.Info("service started", "addr", srv.Addr)
-		srvErr <- srv.ListenAndServe()
+		c.Logger.Info("service started", "addr", c.Server.Addr)
+		if err := c.Server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			srvErr <- fmt.Errorf("failed to start server: %w", err)
+			return
+		}
+		srvErr <- nil
+	}()
+
+	go func() {
+		srvErr <- c.GRPCServer.Serve(lis)
 	}()
 
 	select {
 	case <-ctx.Done():
-		logger.Info("shutdown signal received")
+		c.Logger.Info("shutdown signal received")
 		return nil
 	case err := <-srvErr:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("failed to start server: %w", err)
-		}
-		return nil
+		return err
 	}
 }
 
@@ -83,6 +97,16 @@ func shutdown(ctx context.Context, c *container.Container) error {
 		errs = append(errs, fmt.Errorf("server forced to shutdown: %w", err))
 	} else {
 		c.Logger.Info("server stopped gracefully")
+	}
+
+	c.Hub.Close()
+
+	if err := c.GRPCServer.Shutdown(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("stop grpc server: %w", err))
+	}
+
+	if err := c.Consumer.Stop(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("stop commands consumer: %w", err))
 	}
 
 	if err := c.PositionsPoller.Stop(ctx); err != nil {

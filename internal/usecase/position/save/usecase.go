@@ -14,6 +14,7 @@ type UseCase struct {
 	trips     tripRepository
 	positions positionRepository
 	requests  positionRequestCanceller
+	published positionPublisher
 	txManager txManager
 	clock     clock
 	saved     metric.Int64Counter
@@ -23,6 +24,7 @@ func New(
 	trips tripRepository,
 	positions positionRepository,
 	requests positionRequestCanceller,
+	published positionPublisher,
 	txManager txManager,
 	clk clock,
 	saved metric.Int64Counter,
@@ -31,6 +33,7 @@ func New(
 		trips:     trips,
 		positions: positions,
 		requests:  requests,
+		published: published,
 		txManager: txManager,
 		clock:     clk,
 		saved:     saved,
@@ -65,6 +68,7 @@ func (u *UseCase) Execute(ctx context.Context, in model.SavePosition) (*trip.Pos
 	}
 
 	u.requests.Cancel(p.TripID)
+	u.published.Publish(p)
 	u.saved.Add(ctx, 1)
 	return p, nil
 }

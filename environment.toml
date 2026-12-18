@@ -1,6 +1,6 @@
 schema_version = 1
-lab = 3
-components = ["postgres", "observability", "push"]
+lab = 4
+components = ["postgres", "observability", "push", "redpanda"]
 
 [env]
 HTTP_READ_TIMEOUT = "10s"

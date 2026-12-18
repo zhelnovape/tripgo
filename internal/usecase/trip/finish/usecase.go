@@ -17,10 +17,28 @@ type UseCase struct {
 	clock     clock
 	logger    *slog.Logger
 	completed metric.Int64Counter
+	events    eventPublisher
+	streams   streamCloser
 }
 
-func New(repo tripRepository, txManager txManager, clk clock, logger *slog.Logger, completed metric.Int64Counter) *UseCase {
-	return &UseCase{repo: repo, txManager: txManager, clock: clk, logger: logger, completed: completed}
+func New(
+	repo tripRepository,
+	txManager txManager,
+	clk clock,
+	logger *slog.Logger,
+	completed metric.Int64Counter,
+	events eventPublisher,
+	streams streamCloser,
+) *UseCase {
+	return &UseCase{
+		repo:      repo,
+		txManager: txManager,
+		clock:     clk,
+		logger:    logger,
+		completed: completed,
+		events:    events,
+		streams:   streams,
+	}
 }
 
 func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (*trip.Trip, error) {
@@ -50,8 +68,13 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (*trip.Trip, error)
 		return nil, err
 	}
 
+	u.streams.CloseTrip(t.ID)
 	u.completed.Add(ctx, 1)
 	u.logger.InfoContext(ctx, "trip completed", "trip_id", t.ID)
+
+	if err := u.events.PublishTripCompleted(context.WithoutCancel(ctx), t); err != nil {
+		u.logger.ErrorContext(ctx, "publish trip completed event failed", "trip_id", t.ID, "error", err)
+	}
 
 	return t, nil
 }

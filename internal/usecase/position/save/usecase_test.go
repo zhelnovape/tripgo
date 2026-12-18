@@ -28,6 +28,7 @@ type deps struct {
 	trips     *MocktripRepository
 	positions *MockpositionRepository
 	requests  *MockpositionRequestCanceller
+	published *MockpositionPublisher
 	txManager *MocktxManager
 	clock     *Mockclock
 	metrics   *sdkmetric.ManualReader
@@ -41,6 +42,7 @@ func newUseCase(t *testing.T) (*save.UseCase, deps) {
 		trips:     NewMocktripRepository(ctrl),
 		positions: NewMockpositionRepository(ctrl),
 		requests:  NewMockpositionRequestCanceller(ctrl),
+		published: NewMockpositionPublisher(ctrl),
 		txManager: NewMocktxManager(ctrl),
 		clock:     NewMockclock(ctrl),
 		metrics:   sdkmetric.NewManualReader(),
@@ -59,7 +61,7 @@ func newUseCase(t *testing.T) (*save.UseCase, deps) {
 		}).
 		AnyTimes()
 
-	return save.New(d.trips, d.positions, d.requests, d.txManager, d.clock, saved), d
+	return save.New(d.trips, d.positions, d.requests, d.published, d.txManager, d.clock, saved), d
 }
 
 func (d deps) savedPositions(t *testing.T) int64 {
@@ -111,6 +113,10 @@ func TestUseCase_Execute_Success(t *testing.T) {
 				return nil
 			}),
 		d.requests.EXPECT().Cancel(active.ID),
+		d.published.EXPECT().Publish(gomock.Any()).Do(func(p *trip.Position) {
+			assert.Equal(t, active.ID, p.TripID)
+			assert.Equal(t, int64(42), p.ID)
+		}),
 	)
 
 	got, err := uc.Execute(context.Background(), input(active.ID))
