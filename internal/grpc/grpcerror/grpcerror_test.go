@@ -1,7 +1,10 @@
 package grpcerror_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 
@@ -52,4 +55,28 @@ func TestWrite(t *testing.T) {
 			grpctest.RequireCode(t, err, tc.Code)
 		})
 	}
+}
+
+func TestWrite_DoesNotLogContextErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+		grpcerror.Write(context.Background(), logger, fmt.Errorf("query: %w", err))
+
+		assert.Empty(t, buf.String(), err.Error())
+	}
+}
+
+func TestWrite_LogsInternalErrors(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+	grpcerror.Write(context.Background(), logger, errors.New("connection refused"))
+
+	assert.Contains(t, buf.String(), "connection refused")
 }

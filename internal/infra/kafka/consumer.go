@@ -37,6 +37,29 @@ type Handler interface {
 	Handle(ctx context.Context, rec Record) error
 }
 
+// RetryError сообщает, что результат обработки записи уже определён, но
+// завершающий шаг (например, отправка в DLQ) не удался. При повторе consumer
+// вызывает Retry вместо повторной обработки записи с начала, поэтому бизнес-логика
+// не выполняется второй раз.
+type RetryError struct {
+	Err   error
+	Retry func(ctx context.Context) error
+}
+
+func (e *RetryError) Error() string { return e.Err.Error() }
+
+func (e *RetryError) Unwrap() error { return e.Err }
+
+type partitionKey struct {
+	topic     string
+	partition int32
+}
+
+type pendingRetry struct {
+	offset int64
+	retry  func(ctx context.Context) error
+}
+
 type ConsumerConfig struct {
 	Brokers        []string
 	Group          string
@@ -47,6 +70,8 @@ type ConsumerConfig struct {
 	CommitTimeout  time.Duration
 	LagInterval    time.Duration
 }
+
+const fetchMaxWait = time.Second
 
 type consumerState int
 
@@ -67,6 +92,9 @@ type Consumer struct {
 	lag        atomic.Int64
 	lagGauge   metric.Registration
 
+	pendingMu sync.Mutex
+	pending   map[partitionKey]pendingRetry
+
 	mu         sync.Mutex
 	state      consumerState
 	baseCtx    context.Context
@@ -86,6 +114,9 @@ func NewConsumer(cfg ConsumerConfig, handler Handler, logger *slog.Logger, tel T
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
+		// Возобновлённая партиция начинает читаться только после завершения
+		// текущего long-poll, поэтому ограничиваем его, иначе повтор задержится на 5 с.
+		kgo.FetchMaxWait(fetchMaxWait),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
@@ -99,6 +130,7 @@ func NewConsumer(cfg ConsumerConfig, handler Handler, logger *slog.Logger, tel T
 		logger:     logger,
 		tracer:     tel.TracerProvider.Tracer(instrumentationName),
 		propagator: tel.Propagator,
+		pending:    make(map[partitionKey]pendingRetry),
 		done:       make(chan struct{}),
 		lagDone:    make(chan struct{}),
 	}
@@ -285,28 +317,79 @@ func (c *Consumer) handle(rec *kgo.Record) bool {
 		in.Headers = append(in.Headers, Header{Key: h.Key, Value: h.Value})
 	}
 
-	for {
-		err := c.handler.Handle(ctx, in)
-		if err == nil {
-			return true
-		}
-
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "handle record")
-		if c.procCtx.Err() != nil {
-			return false
-		}
-
-		c.logger.ErrorContext(ctx, "kafka record was not settled, retrying",
-			"topic", rec.Topic,
-			"partition", rec.Partition,
-			"offset", rec.Offset,
-			"error", err,
-		)
-		if !c.sleep(c.procCtx, c.cfg.RetryDelay) {
-			return false
-		}
+	var err error
+	retry := c.takePending(rec)
+	if retry != nil {
+		err = retry(ctx)
+	} else {
+		err = c.handler.Handle(ctx, in)
 	}
+	if err == nil {
+		return true
+	}
+
+	span.RecordError(err)
+	span.SetStatus(codes.Error, "handle record")
+	if c.procCtx.Err() != nil {
+		return false
+	}
+
+	c.logger.ErrorContext(ctx, "kafka record was not settled, retrying",
+		"topic", rec.Topic,
+		"partition", rec.Partition,
+		"offset", rec.Offset,
+		"error", err,
+	)
+
+	// Завершающий шаг, который не удался, повторяем снова, а не всю обработку.
+	var retryErr *RetryError
+	switch {
+	case errors.As(err, &retryErr):
+		c.setPending(rec, retryErr.Retry)
+	case retry != nil:
+		c.setPending(rec, retry)
+	}
+	c.pausePartition(rec)
+	return false
+}
+
+func (c *Consumer) takePending(rec *kgo.Record) func(ctx context.Context) error {
+	key := partitionKey{topic: rec.Topic, partition: rec.Partition}
+
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+
+	p, ok := c.pending[key]
+	delete(c.pending, key)
+	if !ok || p.offset != rec.Offset {
+		return nil
+	}
+	return p.retry
+}
+
+func (c *Consumer) setPending(rec *kgo.Record, retry func(ctx context.Context) error) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+
+	c.pending[partitionKey{topic: rec.Topic, partition: rec.Partition}] = pendingRetry{
+		offset: rec.Offset,
+		retry:  retry,
+	}
+}
+
+// pausePartition останавливает чтение только проблемной партиции, возвращает
+// её позицию на необработанную запись и возобновляет чтение через RetryDelay.
+// Остальные партиции продолжают работать.
+func (c *Consumer) pausePartition(rec *kgo.Record) {
+	topics := map[string][]int32{rec.Topic: {rec.Partition}}
+
+	c.client.PauseFetchPartitions(topics)
+	c.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+		rec.Topic: {rec.Partition: {Epoch: rec.LeaderEpoch, Offset: rec.Offset}},
+	})
+	time.AfterFunc(c.cfg.RetryDelay, func() {
+		c.client.ResumeFetchPartitions(topics)
+	})
 }
 
 func (c *Consumer) commit(rec *kgo.Record) {

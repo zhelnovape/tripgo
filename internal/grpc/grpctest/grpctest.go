@@ -1,6 +1,7 @@
 package grpctest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -27,6 +28,8 @@ func ErrorCases() []ErrorCase {
 		{Name: "not found", Err: fmt.Errorf("get trip: %w", domain.ErrTripNotFound), Code: codes.NotFound},
 		{Name: "completed", Err: domain.ErrTripCompleted, Code: codes.FailedPrecondition},
 		{Name: "driver busy", Err: fmt.Errorf("save trip: %w", domain.ErrDriverBusy), Code: codes.AlreadyExists},
+		{Name: "canceled", Err: fmt.Errorf("get trip: %w", context.Canceled), Code: codes.Canceled},
+		{Name: "deadline exceeded", Err: fmt.Errorf("get trip: %w", context.DeadlineExceeded), Code: codes.DeadlineExceeded},
 		{Name: "internal", Err: errors.New("connection refused"), Code: codes.Internal},
 	}
 }

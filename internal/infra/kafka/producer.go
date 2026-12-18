@@ -98,7 +98,7 @@ func (p *Producer) Publish(ctx context.Context, msg Message) error {
 	p.propagator.Inject(ctx, NewHeaderCarrier(&record.Headers))
 
 	start := time.Now()
-	err := p.client.ProduceSync(ctx, record).FirstErr()
+	err := p.produce(ctx, record)
 	p.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
 		attribute.String(destinationAttr, msg.Topic),
 	))
@@ -109,6 +109,25 @@ func (p *Producer) Publish(ctx context.Context, msg Message) error {
 		return fmt.Errorf("publish to %s: %w", msg.Topic, err)
 	}
 	return nil
+}
+
+// produce публикует запись асинхронно и ждёт результат не дольше ctx.
+// RecordDeliveryTimeout не гарантирует возврат за заданное время: при
+// идемпотентности franz-go может ждать подтверждения уже отправленной записи,
+// поэтому ожидание ограничено ctx отдельно. Запись в этом случае может
+// всё же дойти до брокера, а callback отработает позже в буферизованный канал.
+func (p *Producer) produce(ctx context.Context, record *kgo.Record) error {
+	done := make(chan error, 1)
+	p.client.Produce(ctx, record, func(_ *kgo.Record, err error) {
+		done <- err
+	})
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *Producer) Close() {

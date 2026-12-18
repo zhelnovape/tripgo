@@ -15,6 +15,10 @@ func Code(err error) codes.Code {
 	var validationErr *trip.ValidationError
 
 	switch {
+	case errors.Is(err, context.Canceled):
+		return codes.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return codes.DeadlineExceeded
 	case errors.As(err, &validationErr):
 		return codes.InvalidArgument
 	case errors.Is(err, trip.ErrTripNotFound):
@@ -34,6 +38,10 @@ func Status(err error) error {
 	var validationErr *trip.ValidationError
 
 	switch {
+	case errors.Is(err, context.Canceled):
+		return status.Error(code, "request was canceled")
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(code, "request deadline exceeded")
 	case errors.As(err, &validationErr):
 		return status.Error(code, validationErr.Error())
 	case errors.Is(err, trip.ErrTripNotFound):

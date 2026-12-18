@@ -171,6 +171,22 @@ func TestProducer_BrokerDown(t *testing.T) {
 	assert.Equal(t, "Error", failed.Status().Code.String())
 }
 
+func TestProducer_PublishReturnsWhenContextIsDone(t *testing.T) {
+	cluster := newCluster(t)
+	brokers := cluster.ListenAddrs()
+	cluster.Close()
+	p, _ := newProducer(t, brokers, time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := p.Publish(ctx, kafka.Message{Topic: topic, Key: []byte("k"), Value: []byte("v")})
+
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
 func TestHeaderCarrier(t *testing.T) {
 	t.Parallel()
 

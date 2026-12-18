@@ -287,6 +287,72 @@ func TestConsumer_RetriesUnsettledRecordWithoutSkippingIt(t *testing.T) {
 	assert.Equal(t, []string{"first", "second"}, order)
 }
 
+func TestConsumer_RetryErrorRepeatsOnlyRetryStep(t *testing.T) {
+	brokers := newCluster3(t)
+	var (
+		mu      sync.Mutex
+		handles int
+		retries int
+	)
+	done := make(chan struct{})
+
+	e := newConsumer(t, brokers, handlerFunc(func(_ context.Context, _ kafka.Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		handles++
+		return &kafka.RetryError{
+			Err: assert.AnError,
+			Retry: func(context.Context) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if retries++; retries < 3 {
+					return assert.AnError
+				}
+				close(done)
+				return nil
+			},
+		}
+	}))
+	produce(t, brokers, record(0, "a"))
+	e.start(t)
+
+	waitFor(t, done)
+	require.NoError(t, e.consumer.Stop(context.Background()))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, handles)
+	assert.Equal(t, 3, retries)
+	assert.Equal(t, int64(1), committed(t, brokers)[0])
+}
+
+func TestConsumer_FailingPartitionDoesNotBlockOthers(t *testing.T) {
+	brokers := newCluster3(t)
+	otherDone := make(chan struct{})
+
+	e := newConsumer(t, brokers, handlerFunc(func(_ context.Context, rec kafka.Record) error {
+		if rec.Partition == 0 {
+			select {
+			case <-otherDone:
+				return nil
+			default:
+				return assert.AnError
+			}
+		}
+		if string(rec.Value) == "y" {
+			close(otherDone)
+		}
+		return nil
+	}))
+	produce(t, brokers, record(0, "stuck"), record(1, "x"))
+	e.start(t)
+
+	time.Sleep(100 * time.Millisecond)
+	produce(t, brokers, record(1, "y"))
+
+	waitFor(t, otherDone)
+}
+
 func TestConsumer_StopFinishesCurrentRecordAndSkipsTheRest(t *testing.T) {
 	brokers := newCluster3(t)
 	started := make(chan struct{})

@@ -98,6 +98,9 @@ func (h *Handler) complete(ctx context.Context, rec kafka.Record, commandID stri
 	)
 }
 
+// sendToDLQ фиксирует результат обработки (причину и сообщение для DLQ) один раз.
+// Если публикация не удалась, возвращается kafka.RetryError: consumer повторит
+// только отправку, не выполняя команду заново.
 func (h *Handler) sendToDLQ(ctx context.Context, rec kafka.Record, cause error) error {
 	reason := reasonFor(cause)
 
@@ -111,25 +114,32 @@ func (h *Handler) sendToDLQ(ctx context.Context, rec kafka.Record, cause error) 
 		kafka.Header{Key: "dlq.original_offset", Value: []byte(strconv.FormatInt(rec.Offset, 10))},
 		kafka.Header{Key: "dlq.occurred_at", Value: []byte(h.clock.Now().UTC().Format(time.RFC3339))},
 	)
-
-	err := h.dlq.Publish(ctx, kafka.Message{
+	msg := kafka.Message{
 		Topic:   h.dlqTopic,
 		Key:     rec.Key,
 		Value:   rec.Value,
 		Headers: headers,
-	})
-	if err != nil {
-		return fmt.Errorf("send command to dlq: %w", err)
 	}
 
-	h.count(ctx, resultDLQ)
-	h.logger.ErrorContext(ctx, "command sent to dlq",
-		"reason", reason,
-		"error", cause,
-		"topic", rec.Topic,
-		"partition", rec.Partition,
-		"offset", rec.Offset,
-	)
+	publish := func(ctx context.Context) error {
+		if err := h.dlq.Publish(ctx, msg); err != nil {
+			return fmt.Errorf("send command to dlq: %w", err)
+		}
+
+		h.count(ctx, resultDLQ)
+		h.logger.ErrorContext(ctx, "command sent to dlq",
+			"reason", reason,
+			"error", cause,
+			"topic", rec.Topic,
+			"partition", rec.Partition,
+			"offset", rec.Offset,
+		)
+		return nil
+	}
+
+	if err := publish(ctx); err != nil {
+		return &kafka.RetryError{Err: err, Retry: publish}
+	}
 	return nil
 }
 

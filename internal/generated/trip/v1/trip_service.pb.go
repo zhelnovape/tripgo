@@ -707,9 +707,9 @@ const file_trip_v1_trip_service_proto_rawDesc = "" +
 	"\atrip_id\x18\x01 \x01(\tR\x06tripId\x12=\n" +
 	"\vcoordinates\x18\x02 \x01(\v2\x1b.tripgo.trip.v1.CoordinatesR\vcoordinates\x12;\n" +
 	"\vrecorded_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"recordedAt\"/\n" +
+	"recordedAt\"R\n" +
 	"\x14ListPositionsRequest\x12\x17\n" +
-	"\atrip_id\x18\x01 \x01(\tR\x06tripId\"O\n" +
+	"\atrip_id\x18\x01 \x01(\tR\x06tripIdJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x04fromR\x02toR\x05limit\"O\n" +
 	"\x15ListPositionsResponse\x126\n" +
 	"\tpositions\x18\x01 \x03(\v2\x18.tripgo.trip.v1.PositionR\tpositions\"4\n" +
 	"\x19WatchTripPositionsRequest\x12\x17\n" +

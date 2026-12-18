@@ -231,7 +231,38 @@ func TestHandler_DLQFailureIsReturned(t *testing.T) {
 	err := h.Handle(context.Background(), newRecord("{broken"))
 
 	require.ErrorIs(t, err, dlqErr)
+	var retryErr *kafka.RetryError
+	require.ErrorAs(t, err, &retryErr)
 	assert.Empty(t, d.consumed(t))
+}
+
+func TestHandler_DLQRetryRepeatsOnlyPublishing(t *testing.T) {
+	t.Parallel()
+
+	h, d := newHandler(t)
+	cmd := validPayload(uuid.New(), uuid.New())
+	d.usecase.EXPECT().Execute(gomock.Any(), gomock.Any()).
+		Return(createtrip.Result(0), trip.ErrDriverBusy).Times(1)
+	d.clock.EXPECT().Now().Return(now).Times(1)
+
+	var sent []kafka.Message
+	gomock.InOrder(
+		d.dlq.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(errors.New("broker is down")),
+		d.dlq.EXPECT().Publish(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, msg kafka.Message) error {
+				sent = append(sent, msg)
+				return nil
+			}),
+	)
+
+	err := h.Handle(context.Background(), newRecord(cmd))
+	var retryErr *kafka.RetryError
+	require.ErrorAs(t, err, &retryErr)
+	assert.Empty(t, d.consumed(t))
+
+	require.NoError(t, retryErr.Retry(context.Background()))
+	require.Len(t, sent, 1)
+	assert.Equal(t, map[string]int64{"dlq": 1}, d.consumed(t))
 }
 
 func TestHandler_CancelledContextIsNotSentToDLQ(t *testing.T) {
